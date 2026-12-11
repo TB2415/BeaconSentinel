@@ -1,8 +1,7 @@
 # Find Hub tag station
 
 A small Python program for a PC with Bluetooth that watches for **your own Google
-Find Hub tags** (the network formerly called Find My Device: Chipolo, Pebblebee,
-Moto Tag and similar) and logs when each one **arrives** and **leaves**, in a desktop window or as a background service.
+Find Hub tags** (the network formerly called Find My Device: Tested on Pixel Tag, Chipolo CARD, Chipolo CARD Point, Chipolo ONE Point, Pebblebee Card, Pebblebee Clip, and Moto Tag, ) and logs when each one **arrives** and **leaves**, in a desktop window or as a background service. Tags still work on Google Find Hub.
 
 ```
 2026-12-10T08:02:14-05:00  Keys                 ARRIVED  rssi -61 dBm
@@ -55,8 +54,9 @@ signs in to *your own* Google account and can decrypt it. Its `main.py` only
 uses the key internally: the code it prints next to each tracker's name is the
 tracker's device ID (looks like `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), not
 the key.
+`tools/export_keys.py` writes the keys out for you.
 
-`tools/export_keys.py` writes the keys out for you:
+After installing GoogleFindMyTools:
 
 1. Copy `tools/export_keys.py` into your GoogleFindMyTools folder, next to its
    `main.py`.
@@ -97,30 +97,6 @@ pip install -r requirements.txt
 
 Linux needs BlueZ running (`systemctl status bluetooth`, `bluetoothctl power on`).
 No root is needed; bleak talks to BlueZ over D-Bus.
-
-## Desktop window
-
-```bash
-python -m findmy_station gui            # Windows without a console window: pythonw -m findmy_station gui
-python -m findmy_station gui --demo     # try it with simulated tags first, no Bluetooth needed
-```
-
-![Tags tab](docs/window-tags.png)
-
-- **Tags**: each tag shows **Here** (with a distance band) or **Away** (with when it was last seen). Use
-  **Add tag…** to paste a tag's name and identity key, and **Recalibrate** if a tag stops being recognised.
-- **Arrivals and departures**: the log, filterable by tag, with **Export CSV…**.
-- **Other trackers nearby**: Find Hub trackers that aren't yours, flagged when one is separated from its owner.
-- **Messages**: calibration progress and Bluetooth problems.
-- **Settings…**: every setting, in tabs (Detection, Log, Web and API, Advanced), plus the **Web login**
-  tab for the web pages' username and password. They are saved in `~/.findmy-station/settings.json`.
-
-![Log tab](docs/window-log.png)
-
-The window and the `run` command use the same tags, log and settings folder, so use one or the other
-at a time. Linux needs Tkinter (`sudo apt install python3-tk`); the python.org installer for Windows
-includes it. To open the window at login on a Linux desktop, put a `.desktop` file running
-`/path/to/.venv/bin/python -m findmy_station gui` (with `Path=` set to this folder) in `~/.config/autostart/`.
 
 ## Does it update Find Hub?
 
@@ -203,12 +179,22 @@ hourly). The desktop window has the same two settings.
 With `--http` (or the web page address setting), the station serves:
 
 - `/` the dashboard. Pick a tag above the log to see only its arrivals and
-  departures, or only arrivals or departures. Click a tag's name for its page.
+  departures, or only arrivals or departures. 
+![Web Dashboard](docs/web-dashboard.png)
+
+### **Click a tag's name for its page.**
+
+![Tags Dashboard](docs/web-tag.png)
+
+
 - `/tag/<name>` one tag: status, how long it has been here or away, signal and
   distance, battery, visits and hours here and away in the last day and week,
   its full log and recent readings.
 - `/settings` every setting, the web login, and each tag's notes, with buttons
   to find a tag's clock again or remove it.
+
+![Web Settings](docs/web-settings.png)
+
 
 ### Login
 
@@ -241,6 +227,32 @@ The pages are served over plain HTTP. On a home network that's usually fine;
 to reach them from outside, put them behind a reverse proxy with HTTPS (Caddy,
 nginx) or a VPN rather than opening the port. When the proxy sends
 `X-Forwarded-Proto: https`, the login cookie is marked `Secure`.
+
+
+## Desktop window
+
+```bash
+python -m findmy_station gui            # Windows without a console window: pythonw -m findmy_station gui
+python -m findmy_station gui --demo     # try it with simulated tags first, no Bluetooth needed
+```
+
+![Tags tab](docs/window-tags.png)
+
+- **Tags**: each tag shows **Here** (with a distance band) or **Away** (with when it was last seen). Use
+  **Add tag…** to paste a tag's name and identity key, and **Recalibrate** if a tag stops being recognised.
+- **Arrivals and departures**: the log, filterable by tag, with **Export CSV…**.
+- **Other trackers nearby**: Find Hub trackers that aren't yours, flagged when one is separated from its owner.
+- **Messages**: calibration progress and Bluetooth problems.
+- **Settings…**: every setting, in tabs (Detection, Log, Web and API, Advanced), plus the **Web login**
+  tab for the web pages' username and password. They are saved in `~/.findmy-station/settings.json`.
+
+![Log tab](docs/window-log.png)
+
+The window and the `run` command use the same tags, log and settings folder, so use one or the other
+at a time. Linux needs Tkinter (`sudo apt install python3-tk`); the python.org installer for Windows
+includes it. To open the window at login on a Linux desktop, put a `.desktop` file running
+`/path/to/.venv/bin/python -m findmy_station gui` (with `Path=` set to this folder) in `~/.config/autostart/`.
+
 
 ### API for apps and ERPs
 
