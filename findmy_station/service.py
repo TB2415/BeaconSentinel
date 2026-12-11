@@ -1,0 +1,318 @@
+"""Runs the scanner on a background thread and calibrates new tags by itself.
+
+Used by both the command line (`run`) and the desktop window (`gui`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+
+from .calibrate import calibrate_tag
+from .station import Station
+
+
+@dataclass
+class Settings:
+    away: float = 180            # seconds unheard before "left"
+    min_rssi: float = -100       # ignore weaker sightings
+    arrive_hits: int = 2         # sightings needed to count as "arrived"...
+    arrive_within: float = 60    # ...within this many seconds
+    rssi_at_1m: float = -60.0    # for the distance estimate
+    max_years: float = 3.0       # how far back calibration searches a tag's clock
+    added: str = ""              # YYYY-MM-DD the tags were added to the account, speeds calibration
+    adapter: str = ""            # Linux: e.g. hci1
+    http: str = ""               # e.g. 0.0.0.0:8090 to serve the web pages
+    keep_sightings_days: float = 30   # delete signal readings older than this (0 = keep forever)
+    keep_events_days: float = 0       # delete arrivals/departures older than this (0 = keep forever)
+    sighting_every: float = 30   # store at most one signal reading per tag per N seconds
+    log_others: bool = False     # also log sightings of trackers that are not yours
+    on_event: str = ""           # command to run on each arrival/departure
+    api_token: str = ""          # if set, /api/ needs "Authorization: Bearer <token>"
+    cors: str = ""               # origin allowed to call /api/ from a browser app, e.g. http://erp.lan
+    webhook: str = ""            # URL to POST each arrival/departure to
+    webhook_secret: str = ""     # signs webhook bodies (X-Findmy-Signature)
+    timezone: str = ""           # e.g. America/New_York; blank = this computer's zone
+    web_user: str = ""           # web page login; no login while web_password is empty
+    web_password: str = ""       # PBKDF2 hash, never the password itself
+
+    @classmethod
+    def load(cls, path: Path) -> "Settings":
+        try:
+            data = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return cls()
+        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+    def save(self, path: Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(self), indent=2))
+        try:
+            os.chmod(tmp, 0o600)  # holds the API token, webhook secret and login hash
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+    def added_ts(self) -> float | None:
+        return datetime.fromisoformat(self.added).timestamp() if self.added else None
+
+    def copy(self) -> "Settings":
+        return Settings(**asdict(self))
+
+
+@dataclass(frozen=True)
+class Field:
+    key: str
+    label: str
+    type: type
+    group: str
+    secret: bool = False        # never shown back; blank keeps the current value
+    restart: bool = False       # takes effect when the station restarts
+    web: bool = True            # can be changed from the web page
+
+
+# One list drives the desktop window, the web settings page and validation.
+FIELDS = [
+    Field("away", "Count a tag as left after this many seconds unheard", float, "Detection"),
+    Field("min_rssi", "Ignore signals weaker than (dBm)", float, "Detection"),
+    Field("arrive_hits", "Sightings needed to count as arrived", int, "Detection"),
+    Field("arrive_within", "...within this many seconds", float, "Detection"),
+    Field("rssi_at_1m", "Signal at 1 m from this PC, for distances (dBm)", float, "Detection"),
+    Field("adapter", "Bluetooth adapter (Linux, e.g. hci1; blank = default)", str, "Detection", restart=True),
+    Field("timezone", "Time zone (e.g. America/New_York; blank = this computer's)", str, "Log"),
+    Field("keep_events_days", "Keep arrivals and departures for (days, 0 = forever)", float, "Log"),
+    Field("keep_sightings_days", "Keep signal readings for (days, 0 = forever)", float, "Log"),
+    Field("sighting_every", "Store one signal reading per tag every (seconds)", float, "Log"),
+    Field("log_others", "Also log trackers that aren't yours", bool, "Log"),
+    Field("http", "Web page address (e.g. 0.0.0.0:8090; blank = off)", str, "Web and API", restart=True),
+    Field("api_token", "API token (blank = no token)", str, "Web and API", secret=True),
+    Field("cors", "Browser app allowed to call the API (e.g. http://erp.lan)", str, "Web and API"),
+    Field("webhook", "Send each arrival and departure to (URL)", str, "Web and API"),
+    Field("webhook_secret", "Webhook signing secret", str, "Web and API", secret=True),
+    Field("on_event", "Command to run on each arrival and departure", str, "Advanced", web=False),
+    Field("max_years", "Search tag clocks back this many years", float, "Advanced"),
+    Field("added", "Date tags were added to the account (YYYY-MM-DD)", str, "Advanced"),
+]
+FIELD_BY_KEY = {f.key: f for f in FIELDS}
+
+
+def parse_field(key: str, raw) -> object:
+    """Turn what someone typed into a setting's value, or raise ValueError
+    with a message that says what's wrong."""
+    f = FIELD_BY_KEY[key]
+    if f.type is bool:
+        return raw if isinstance(raw, bool) else str(raw).strip().lower() in ("1", "true", "yes", "on")
+    raw = str(raw).strip()
+    if f.type in (int, float):
+        try:
+            v = f.type(raw)
+        except ValueError:
+            raise ValueError("enter a number" if f.type is float else "enter a whole number") from None
+        if key in ("keep_events_days", "keep_sightings_days", "sighting_every", "away", "arrive_within",
+                   "max_years") and v < 0:
+            raise ValueError("can't be negative")
+        if key == "arrive_hits" and v < 1:
+            raise ValueError("must be at least 1")
+        return v
+    if key == "http" and raw:
+        port = raw.rpartition(":")[2]
+        if not port.isdigit() or not 0 < int(port) < 65536:
+            raise ValueError("use a port, or address:port, e.g. 0.0.0.0:8090")
+    if key in ("webhook", "cors") and raw and not raw.lower().startswith(("http://", "https://")):
+        raise ValueError("must start with http:// or https://")
+    if key == "added" and raw:
+        try:
+            datetime.fromisoformat(raw)
+        except ValueError:
+            raise ValueError("use YYYY-MM-DD") from None
+    if key == "timezone" and raw:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(raw)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("unknown time zone; use a name like America/New_York") from None
+    return raw
+
+
+def apply_settings(station: Station, current: Settings, new: Settings, log=print) -> list[str]:
+    """Copy `new` into `current` (the object everything else reads) and
+    apply what can change while running.  Returns the labels of changed
+    settings that only take effect after a restart."""
+    from .storage import set_timezone
+    restart = [f.label for f in FIELDS if f.restart and getattr(new, f.key) != getattr(current, f.key)]
+    webhook_changed = (new.webhook, new.webhook_secret) != (current.webhook, current.webhook_secret)
+    current.__dict__.update(new.copy().__dict__)
+    p = station.presence
+    p.away_after, p.min_rssi = current.away, current.min_rssi
+    p.arrive_hits, p.arrive_within = current.arrive_hits, current.arrive_within
+    station.rssi_at_1m = current.rssi_at_1m
+    station.log_others = current.log_others
+    station.on_event = current.on_event or None
+    if station.store:
+        station.store.sighting_every = current.sighting_every
+    set_timezone(current.timezone)
+    if webhook_changed or (current.webhook and station.webhook is None):
+        from .webhook import Webhook
+        station.webhook = Webhook(current.webhook, current.webhook_secret, log=log) if current.webhook else None
+    return restart
+
+
+def calibrate_pending(station: Station, max_years: float = 3.0, since: float | None = None,
+                      log=print, on_start=None) -> int:
+    """Try to find the clock of every tag that has none yet, using the
+    identifiers the station has heard but not matched.  Returns how many
+    tags were calibrated."""
+    found = 0
+    obs = dict(station.observations)
+    # Quick guesses for every tag first, so tags with a good hint match within
+    # seconds; then the long search, tag by tag.
+    for stage in ("quick", "long"):
+        for tag in list(station.tag_store.tags):
+            if tag.clock_offset is not None:
+                continue
+            if on_start:
+                on_start(tag.name)
+            if stage == "quick":
+                log(f"Calibrating {tag.name} against {len(obs)} identifiers heard (quick check)...")
+            else:
+                log(f"Calibrating {tag.name}: full search...")
+            hint = tag.paired if tag.paired else since
+            off = calibrate_tag(tag.key, obs, tag.curve, max_years=max_years, since=hint, log=log, stage=stage)
+            if off is None:
+                if stage == "long":
+                    log(f"  {tag.name}: no match yet (is it in range? is the key right?)")
+                continue
+            with station.lock:
+                tag.clock_offset = off
+                station.tag_store.save()
+            found += 1
+            log(f"  {tag.name}: matched. Clock offset {off:+,} s.")
+    return found
+
+
+class StationService:
+    def __init__(self, station: Station, settings: Settings | None = None, log=print, feeder=None,
+                 retry_every: float = 120):
+        self.station = station
+        self.settings = settings or Settings()
+        self.log = log
+        self.feeder = feeder  # async callable replacing the Bluetooth scanner (demo/tests)
+        self.retry_every = retry_every
+        self.thread: threading.Thread | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.stop_event: asyncio.Event | None = None
+        self.error: str | None = None
+        self.running = False
+        self.calibrating: str | None = None
+        self._cal_busy = False
+        self._cal_last = 0.0
+        self._cal_tried: set[bytes] = set()
+        self._pruned_at = 0.0
+        self.prune_every = 3600.0
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        if self.thread and self.thread.is_alive():
+            return
+        self.error = None
+        self.thread = threading.Thread(target=self._thread_main, name="scanner", daemon=True)
+        self.thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        if self.loop and self.stop_event:
+            try:
+                self.loop.call_soon_threadsafe(self.stop_event.set)
+            except RuntimeError:
+                pass
+        if self.thread:
+            self.thread.join(timeout)
+
+    def is_alive(self) -> bool:
+        return bool(self.thread and self.thread.is_alive())
+
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self._main())
+        except BaseException as e:  # SystemExit from the scanner carries a readable message
+            self.error = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+            self.log(self.error)
+        finally:
+            self.running = False
+
+    async def _main(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.stop_event = asyncio.Event()
+        self.running = True
+        if self.feeder:
+            await self.feeder(self.station, self.stop_event, self.on_tick)
+        else:
+            from .scanner import run_scanner
+            await run_scanner(self.station, self.stop_event, on_tick=self.on_tick,
+                              adapter=self.settings.adapter or None)
+
+    def apply(self, new: Settings) -> list[str]:
+        """Change settings while running; returns what needs a restart."""
+        restart = apply_settings(self.station, self.settings, new, self.log)
+        self._pruned_at = 0.0  # tidy with the new retention soon
+        return restart
+
+    def on_tick(self) -> None:
+        self.maybe_calibrate()
+        self.maybe_prune()
+
+    # ---------------------------------------------------------- log storage
+    def maybe_prune(self, now: float | None = None) -> None:
+        store = self.station.store
+        now = time.time() if now is None else now
+        if store is None or now - self._pruned_at < self.prune_every:
+            return
+        self._pruned_at = now
+        try:
+            ev, si = store.prune(now, self.settings.keep_sightings_days, self.settings.keep_events_days)
+        except Exception as e:  # a locked or damaged database shouldn't stop the scanner
+            self.log(f"Couldn't tidy the log: {type(e).__name__}: {e}")
+            return
+        if ev or si:
+            self.log(f"Tidied the log: removed {si:,} old signal readings and {ev:,} old arrivals/departures.")
+
+    # ---------------------------------------------------------- calibration
+    def recalibrate(self, name: str) -> None:
+        tag = self.station.tag_store.get(name)
+        if tag is None:
+            return
+        with self.station.lock:
+            tag.clock_offset = None
+            self.station.tag_store.save()
+        self._cal_tried.clear()
+        self._cal_last = 0.0
+
+    def maybe_calibrate(self) -> None:
+        if self._cal_busy or not any(t.clock_offset is None for t in self.station.tag_store.tags):
+            return
+        heard = set(self.station.observations)
+        if not (heard - self._cal_tried) or time.time() - self._cal_last < self.retry_every:
+            return
+        self._cal_busy = True
+        self._cal_last = time.time()
+        self._cal_tried |= heard
+
+        def work():
+            try:
+                calibrate_pending(self.station, self.settings.max_years, self.settings.added_ts(),
+                                  log=self.log, on_start=lambda n: setattr(self, "calibrating", n))
+            except Exception as e:
+                self.log(f"Calibration failed: {type(e).__name__}: {e}")
+            finally:
+                self.calibrating = None
+                self._cal_busy = False
+
+        threading.Thread(target=work, name="calibrate", daemon=True).start()

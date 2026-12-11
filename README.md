@@ -1,0 +1,402 @@
+# Find Hub tag station
+
+A small Python program for a PC with Bluetooth that watches for **your own Google
+Find Hub tags** (the network formerly called Find My Device: Chipolo, Pebblebee,
+Moto Tag and similar) and logs when each one **arrives** and **leaves**, in a desktop window or as a background service.
+
+```
+2026-12-10T08:02:14-05:00  Keys                 ARRIVED  rssi -61 dBm
+2026-12-10T08:40:51-05:00  Backpack             ARRIVED  rssi -74 dBm
+2026-12-10T12:15:03-05:00  Keys                 LEFT     rssi -83 dBm  (present for 4h 12m)
+```
+
+It runs on Linux (BlueZ), Windows 10/11 and Raspberry Pi, through the
+[bleak](https://github.com/hbldh/bleak) Bluetooth library. Everything stays on
+the PC: nothing is sent to Google or anywhere else.
+
+This is an independent project. It is not made, endorsed or supported by
+Google. "Find Hub" and "Find My Device" are Google's names for their service.
+
+## How it recognises your tags (and why it needs their keys)
+
+A Find Hub tag broadcasts a Bluetooth advertisement at least every 2 seconds.
+The part that identifies it is service data for UUID `0xFEAA`:
+
+| byte | meaning |
+|---|---|
+| 0 | frame type: `0x40` normal, `0x41` "unwanted tracking protection" (separated from its owner) |
+| 1–20 | ephemeral identifier (EID), 20 bytes (32 bytes on newer 256-bit tags) |
+| 21 | hashed flags: battery level and the separated bit, masked per identifier (optional) |
+
+The EID is **not** a fixed ID. About every 17 minutes (1024 s) the tag derives a
+new one from its secret 32-byte **ephemeral identity key (EIK)** and its own
+internal clock, and changes its Bluetooth MAC address at the same moment:
+
+```
+data = FF×11 | 0x0A | T | 00×11 | 0x0A | T      (T = tag clock, low 10 bits cleared)
+r    = AES-256-ECB(EIK, data) mod n
+EID  = x-coordinate of r·G on secp160r1 (or secp256r1)
+```
+
+So without the key, one tag looks like a brand-new stranger every 17 minutes,
+and there is no way to say "my keys came back". **With** the key, the station
+computes what each of your tags should be broadcasting right now and matches it
+exactly, so a match is certain, not a guess.
+
+Source: Google's
+[Find Hub Network Accessory Specification](https://developers.google.com/nearby/fast-pair/specifications/extensions/fmdn).
+
+### Getting the identity key for each tag
+
+The Find Hub app does not show the key. Your account holds it encrypted, and
+the open-source project
+[GoogleFindMyTools](https://github.com/leonboe1/GoogleFindMyTools) (a separate project)
+signs in to *your own* Google account and can decrypt it. Its `main.py` only
+uses the key internally: the code it prints next to each tracker's name is the
+tracker's device ID (looks like `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), not
+the key.
+
+`tools/export_keys.py` writes the keys out for you:
+
+1. Copy `tools/export_keys.py` into your GoogleFindMyTools folder, next to its
+   `main.py`.
+2. In that folder, with the same Python you use for GoogleFindMyTools, run
+   `python export_keys.py`. It signs in the same way `main.py` does and writes
+   `findmy-keys.json` (readable only by you). It prints tag names, never keys.
+3. Copy `findmy-keys.json` to the station and run
+   `python -m findmy_station import-keys findmy-keys.json`.
+4. Delete `findmy-keys.json` from both places.
+
+The file also carries each tag's pairing date, which the station uses as a hint
+to find the tag's clock faster. Treat the keys like passwords: anyone holding
+one can follow that tag.
+
+If you remove a tag from your account and add it again, it gets a new key, so
+add it here again.
+
+### The tag's clock
+
+The identifier also depends on the tag's own seconds counter, which is not Unix
+time and is not published anywhere. The station works it out once per tag by
+**calibration**: it listens for a minute, then tries every 17-minute window over
+the last few years until one produces an identifier it heard. That takes under
+a minute on a 4-core PC (a few minutes on a Raspberry Pi). After that it keeps
+the clock in step by itself, tolerating about ±50 minutes of drift. If a tag
+stops matching after a battery swap or reset, recalibrate it.
+
+## Install
+
+Python 3.10 or newer.
+
+```bash
+cd findmy-tracker
+python3 -m venv .venv
+. .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+Linux needs BlueZ running (`systemctl status bluetooth`, `bluetoothctl power on`).
+No root is needed; bleak talks to BlueZ over D-Bus.
+
+## Desktop window
+
+```bash
+python -m findmy_station gui            # Windows without a console window: pythonw -m findmy_station gui
+python -m findmy_station gui --demo     # try it with simulated tags first, no Bluetooth needed
+```
+
+![Tags tab](docs/window-tags.png)
+
+- **Tags**: each tag shows **Here** (with a distance band) or **Away** (with when it was last seen). Use
+  **Add tag…** to paste a tag's name and identity key, and **Recalibrate** if a tag stops being recognised.
+- **Arrivals and departures**: the log, filterable by tag, with **Export CSV…**.
+- **Other trackers nearby**: Find Hub trackers that aren't yours, flagged when one is separated from its owner.
+- **Messages**: calibration progress and Bluetooth problems.
+- **Settings…**: every setting, in tabs (Detection, Log, Web and API, Advanced), plus the **Web login**
+  tab for the web pages' username and password. They are saved in `~/.findmy-station/settings.json`.
+
+![Log tab](docs/window-log.png)
+
+The window and the `run` command use the same tags, log and settings folder, so use one or the other
+at a time. Linux needs Tkinter (`sudo apt install python3-tk`); the python.org installer for Windows
+includes it. To open the window at login on a Linux desktop, put a `.desktop` file running
+`/path/to/.venv/bin/python -m findmy_station gui` (with `Path=` set to this folder) in `~/.config/autostart/`.
+
+## Does it update Find Hub?
+
+No. The station only listens. It sends nothing to Google, so it doesn't change the location Find Hub
+shows. Find Hub gets locations from your phone and other Android phones that hear the tag, and
+that keeps working as before; this station adds its own arrive-and-leave log alongside it.
+
+## Use from the command line
+
+Run every command from the `findmy-tracker` folder.
+
+```bash
+# 1. Add your tags from the file tools/export_keys.py wrote (see above),
+python -m findmy_station import-keys findmy-keys.json
+#    or one at a time. Leave the key off to be prompted, so it stays out of shell history.
+python -m findmy_station add-tag Keys
+python -m findmy_station add-tag Backpack
+python -m findmy_station tags
+
+# 2. With the tags next to the PC, work out their clocks (or skip this:
+#    `run` calibrates by itself the first time it hears an unmatched tag).
+python -m findmy_station calibrate
+#    --added 2025-08-14   date you added the tags to your account, speeds it up
+
+# 3. Set a login for the web pages (needed for the web settings page).
+python -m findmy_station set-password
+
+# 4. Run the station with its web pages on your network.
+python -m findmy_station run --http 0.0.0.0:8090
+```
+
+`run` prints each arrival and departure, stores them in `~/.findmy-station/station.db`
+(SQLite), and with `--http` serves the web pages and API described below. Use
+`127.0.0.1:8090` instead to keep them on the PC only.
+
+```bash
+python -m findmy_station events              # last 7 days
+python -m findmy_station events --days 30 --csv arrivals.csv
+python -m findmy_station scan                # live view of every Find Hub tracker in range
+python -m findmy_station demo                # simulated run, no Bluetooth needed
+```
+
+### Settings
+
+`run` reads `~/.findmy-station/settings.json`, which you can change on the web
+settings page or in the window. Any option below given on the command line wins
+over the file, and the web settings page shows it as fixed, so keep the command
+line short (`--http` is usually enough) and change the rest on the page.
+
+| option | default | what it does |
+|---|---|---|
+| `--away` | 180 | seconds without hearing a tag before it counts as **left**. PCs miss many packets, so keep this at a few minutes |
+| `--min-rssi` | -100 | ignore sightings weaker than this. Raise to e.g. `-80` to count only tags in the same room as the PC |
+| `--arrive-hits` | 2 | sightings within a minute needed before a tag counts as **arrived** |
+| `--rssi-at-1m` | -60 | what your tag reads at 1 m from this PC; set it from `scan` to make distances less wrong |
+| `--on-event CMD` | – | run a command on each arrival/departure, with `FINDMY_TAG`, `FINDMY_EVENT`, `FINDMY_TIME`, `FINDMY_RSSI` set (e.g. to send a message) |
+| `--adapter hci1` | – | Linux: pick a Bluetooth adapter |
+| `--data-dir` | `~/.findmy-station` | where `tags.json` (keys) and `station.db` (log) live |
+| `--timezone` | this computer's | show times in this zone, e.g. `America/New_York` for EST/EDT (or set `FINDMY_TIMEZONE`) |
+| `--keep-sightings-days` | 30 | delete signal readings older than this; `0` keeps them forever |
+| `--keep-events-days` | 0 | delete arrivals/departures older than this; `0` keeps them forever |
+| `--api-token` | – | require a token for `/api/` (or set `FINDMY_API_TOKEN`) |
+| `--cors ORIGIN` | – | let a browser app at that address call `/api/` |
+| `--webhook URL` | – | POST each arrival/departure to `URL` as JSON |
+| `--webhook-secret` | – | sign webhook bodies (or set `FINDMY_WEBHOOK_SECRET`) |
+| `--log-others` | off | also log anonymous sightings of trackers that aren't yours |
+| `--sighting-every` | 30 | store at most one signal reading per tag per this many seconds |
+| `--max-years`, `--added` | 3, – | how far back calibration searches; the date you added the tags speeds it up |
+
+### Log storage
+
+Arrivals and departures are small and kept forever unless you set
+`--keep-events-days`. The station also stores one signal reading per tag every
+30 seconds while it's in range; with 10 tags always present that's roughly
+1 GB a year, so by default readings older than 30 days are deleted (checked
+hourly). The desktop window has the same two settings.
+
+## Web pages and API
+
+With `--http` (or the web page address setting), the station serves:
+
+- `/` the dashboard. Pick a tag above the log to see only its arrivals and
+  departures, or only arrivals or departures. Click a tag's name for its page.
+- `/tag/<name>` one tag: status, how long it has been here or away, signal and
+  distance, battery, visits and hours here and away in the last day and week,
+  its full log and recent readings.
+- `/settings` every setting, the web login, and each tag's notes, with buttons
+  to find a tag's clock again or remove it.
+
+### Login
+
+Until you set a login, the pages are open to anyone who can reach the port and
+the settings page is off. Set one on the station, as the user the station runs
+as:
+
+```bash
+python -m findmy_station set-password            # asks for a username and password (8+ characters)
+python -m findmy_station set-password --clear    # removes it
+```
+
+or in the window under **Settings… > Web login**. A running station picks it up
+on the next page load; no restart is needed. Change it later on the settings
+page.
+
+- The password is stored only as a salted PBKDF2-SHA256 hash in `settings.json`
+  (readable only by the station's user).
+- Signing in sets a cookie that lasts until you sign out, 7 days without a
+  visit, or 30 days. Restarting the station signs everyone out, and so does
+  changing the password.
+- Five wrong passwords from one address within 10 minutes lock that address
+  out for 10 minutes.
+- Forms carry a per-session token and refuse posts from other sites.
+- The `on_event` command can't be changed from the web, because it runs a
+  program on the station. Tags are added on the station (`import-keys`,
+  `add-tag` or the window) so the keys never cross the network.
+
+The pages are served over plain HTTP. On a home network that's usually fine;
+to reach them from outside, put them behind a reverse proxy with HTTPS (Caddy,
+nginx) or a VPN rather than opening the port. When the proxy sends
+`X-Forwarded-Proto: https`, the login cookie is marked `Secure`.
+
+### API for apps and ERPs
+
+All read-only JSON. Keys, the token and the password are never included.
+
+- With an API token set, send it as `Authorization: Bearer <token>` (or
+  `X-API-Key: <token>`). A browser that's signed in to the pages can also read
+  the API.
+- With no token, the API follows the pages: open when no login is set,
+  otherwise only for a signed-in browser. Set a token for apps and ERPs.
+
+| endpoint | returns |
+|---|---|
+| `GET /api/health` | `{"ok": true}`; no token needed |
+| `GET /api/info` | version, uptime, log size and row counts, retention settings, webhook counts |
+| `GET /api/status` | everything the dashboard shows |
+| `GET /api/tags` | your tags with status, last seen, signal, battery, pairing date, notes |
+| `GET /api/tags/<name>` | one tag plus `stats` (visits and hours here, day and week) and its last 20 events |
+| `GET /api/events` | arrivals/departures, newest first |
+| `GET /api/events.csv` | the same as a CSV file |
+| `GET /api/sightings` | signal readings, newest first |
+
+`/api/events` and `/api/events.csv` take `tag`, `event` (`arrived` or `left`),
+`since` and `until` (Unix seconds or e.g. `2026-12-10T08:00`), `limit`
+(default 200, max 5000) and `after_id`. `/api/sightings` takes `tag`, `since`,
+`until` and `limit`.
+
+Each event has an `id` that only ever goes up. To keep another system in step,
+store the last `id` you received and ask for `/api/events?after_id=<id>`; that
+returns only newer events, oldest first.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "http://station.lan:8090/api/events?tag=Keys&since=2026-12-01"
+```
+
+```json
+{"id": 41, "ts": 1765400000.0, "time": "2026-12-10T15:53:20-05:00", "tag": "Keys",
+ "event": "left", "rssi": -82, "detail": "present for 2h 4m"}
+```
+
+### Webhook (push instead of polling)
+
+`--webhook https://erp.lan/hooks/tags` POSTs each arrival and departure as it
+happens, with the same fields as `/api/events`. Delivery is retried 4 times
+over about a minute, then dropped with a line in the log; the event is still in
+`/api/events`, so a receiver can catch up with `after_id`. With
+`--webhook-secret`, each request carries
+`X-Findmy-Signature: sha256=<HMAC-SHA256 of the body>` so the receiver can check
+it came from the station.
+
+### Run it as a service (Linux)
+
+`/etc/systemd/system/findmy-station.service`:
+
+Replace `YOUR_USER` with the account that owns the tags and settings (its
+`~/.findmy-station` folder is used).
+
+```ini
+[Unit]
+Description=Find Hub tag station
+After=bluetooth.target
+Wants=bluetooth.target
+
+[Service]
+User=YOUR_USER
+WorkingDirectory=/opt/findmy-tracker
+ExecStart=/opt/findmy-tracker/.venv/bin/python -m findmy_station run --http 0.0.0.0:8090
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now findmy-station
+journalctl -u findmy-station -f
+sudo -u YOUR_USER /opt/findmy-tracker/.venv/bin/python -m findmy_station set-password
+```
+
+Settings changed on the web page apply at once, except the Bluetooth adapter and
+the web page address, which need `sudo systemctl restart findmy-station`.
+
+## Limits, plainly
+
+- **Your tags only, and only with their keys.** Without a key the station can
+  see that *a* Find Hub tag is nearby, never *which* one across rotations.
+- **Presence, not location.** It knows a tag is in Bluetooth range of this PC
+  (typically 10–30 m indoors) and roughly how strong the signal is. It cannot
+  say where a tag went; that needs Google's network and the Find Hub app.
+- **Distance is rough.** Signal strength swings 10 dB with pockets, bodies and
+  walls, about 2.5× in distance. The page shows bands ("very close", "in the
+  room", "nearby", "edge of range") and a metre estimate to be read loosely.
+- **"Left" is "not heard for `--away` seconds".** A tag in a metal box, a dead
+  battery or a PC whose Bluetooth froze also looks like leaving. The time logged
+  for a departure is when it was last heard.
+- **256-bit tags** advertise with Bluetooth 5 extended advertising; the PC's
+  adapter must support it to hear them. Most current tags use the 160-bit form.
+- **Battery level** comes from the masked flags byte. Google publishes no test
+  values for that step, so treat the battery reading as best effort.
+- **Clock drift.** Matching allows about ±50 minutes and re-centres on every
+  match, so a station that runs continuously stays in step. A tag that has been
+  away for months may need `calibrate --tag NAME`.
+
+## Other trackers
+
+`scan` also lists Find Hub trackers that are not yours, by a short anonymous
+identifier, and marks any that broadcast "separated from owner" (frame `0x41`),
+which is what Android's unknown-tracker alerts look for. `run` keeps nothing
+about other people's trackers unless you add `--log-others`.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests                  # window tests need a display; on a headless Linux box: xvfb-run python -m pytest tests
+```
+
+The tests cover the curve maths (checked against the `ecdsa` and
+`cryptography` libraries), identifier generation and rotation, advertisement
+parsing, flag decoding, matching with clock drift, calibration, the
+arrive/leave logic, the SQLite log, the event hook, the web pages, login and
+settings page, and the desktop window. They
+cannot exercise a real Bluetooth radio, and Google publishes no official
+identifier test values, so the first real check is your own tags: if
+`calibrate` matches them, the identifier maths is right.
+
+## Files
+
+```
+findmy_station/
+  adparse.py     recognise Find Hub (0xFEAA) and Fast Pair (0xFE2C) adverts
+  curves.py      secp160r1 / secp256r1 point maths (no extra dependency)
+  eid.py         identifier, flags and clock search
+  calibrate.py   find each tag's clock, using every CPU core
+  tags.py        your tags and matching
+  presence.py    arrived / left logic
+  proximity.py   signal strength to distance bands
+  station.py     ties it together
+  scanner.py     Bluetooth input (bleak)
+  storage.py     SQLite log, filters, stats, retention and CSV export
+  web.py         dashboard, tag pages, settings page, login and JSON API
+  auth.py        password hashing, sign-in sessions and lockout
+  webhook.py     pushes events to another system
+  gui.py         desktop window (Tkinter)
+  service.py     settings, background scanning and automatic calibration, shared by `run` and the window
+  demo.py        simulated run
+  cli.py         commands
+tools/
+  export_keys.py run inside GoogleFindMyTools to export your tags' keys
+```
+
+## Security notes
+
+- `tags.json` holds your tags' identity keys and `settings.json` holds the API
+  token, webhook secret and login hash. Both are written readable only by
+  their owner. Don't commit them or share them: anyone with a tag's key can
+  follow that tag. The included `.gitignore` leaves them out.
+- Found a security problem? Please report it privately to the maintainer
+  rather than in a public issue.

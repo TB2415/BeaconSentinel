@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest
+ecdsa  # only used by the tests, to cross-check the curve maths
