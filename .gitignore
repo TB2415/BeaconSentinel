@@ -12,6 +12,8 @@ dist/
 tags.json
 settings.json
 settings.tmp
+receiver.json
+receiver.tmp
 findmy-keys.json
 *.db
 *.db-journal

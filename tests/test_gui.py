@@ -56,13 +56,13 @@ def test_demo_window_shows_tags_and_log(root, tmp_path):
         rows = {iid: app.tags_tree.item(iid, "values") for iid in app.tags_tree.get_children()}
         events = [app.events_tree.item(i, "values")[2] for i in app.events_tree.get_children()]
         return (set(rows) == {"Keys", "Backpack"} and rows["Keys"][1] == "Here"
-                and rows["Backpack"][4] == "low" and events.count("Arrived") == 2
+                and rows["Backpack"][5] == "low" and events.count("Arrived") == 2
                 and "2 of 2 tags here" in app.headline.cget("text"))
 
     pump_until(root, ready)
     rows = {iid: app.tags_tree.item(iid, "values") for iid in app.tags_tree.get_children()}
     assert set(rows) == {"Keys", "Backpack"}
-    assert rows["Keys"][1] == "Here" and rows["Backpack"][4] == "low"
+    assert rows["Keys"][1] == "Here" and rows["Backpack"][5] == "low"
     events = [app.events_tree.item(i, "values")[2] for i in app.events_tree.get_children()]
     assert events.count("Arrived") == 2
     assert "2 of 2 tags here" in app.headline.cget("text")
@@ -138,3 +138,63 @@ def test_formatting():
     now = time.time()
     assert ":" in fmt_time(now, now) and ("AM" in fmt_time(now, now) or "PM" in fmt_time(now, now))
     assert fmt_ago(30) == "just now" and fmt_ago(600) == "10 min ago"
+
+
+def test_settings_dialog_makes_a_receiver_key(root):
+    d = SettingsDialog(root, Settings())
+    d._new_key()
+    key = d.key_shown.get()
+    d.vars["site_name"].set("House")
+    d.on_ok()
+    assert d.result.receiver_token == key and len(key) >= 30 and d.result.site_name == "House"
+
+
+def test_main_window_shows_sites(root, tmp_path):
+    import json
+    from findmy_station.tags import Tag, TagStore
+    data = tmp_path / "data"
+    ts = TagStore(data / "tags.json")
+    ts.tags = [Tag("Keys", bytes(range(32)).hex(), clock_offset=0)]
+    ts.save()
+    Settings(local_scan=False, receiver_token="k" * 24, site_name="House").save(data / "settings.json")
+    app = App(root, data)
+    from findmy_station import eid as E
+    from findmy_station.curves import SECP160R1
+    now = time.time()
+    readings = [{"t": now - d, "r": -60, "d": (bytes([0x40]) + E.compute_eid(bytes(range(32)), int(now - d),
+                                                                             SECP160R1)).hex()} for d in (2, 0)]
+    app.station.receive("Garage", readings, sent=now)
+    pump_until(root, lambda: app.sites_tree.get_children() and app.tags_tree.item("Keys", "values")[2] == "Garage")
+    sites = [app.sites_tree.item(i, "values") for i in app.sites_tree.get_children()]
+    assert [s[0] for s in sites] == ["Garage"] and sites[0][1] == "Online"
+    assert "Site" in app.tags_tree["displaycolumns"]
+    assert app.events_tree.item(app.events_tree.get_children()[0], "values")[3] == "Garage"
+    assert app.service.is_alive()  # listening only to receivers, no Bluetooth needed
+    app.on_close()
+
+
+def test_receiver_window(root, tmp_path):
+    import asyncio
+    from findmy_station.adparse import FHN_UUID
+    from findmy_station.gui import ReceiverApp
+    from findmy_station.receiver import ReceiverSettings
+    sent = []
+
+    def post(url, token, body, timeout=15):
+        sent.append(body)
+        return {"ok": True}
+
+    async def scanner(receiver, stop):
+        receiver.handle_service_data("AA", -60, {FHN_UUID: bytes([0x40]) + bytes(20)})
+        await stop.wait()
+
+    data = tmp_path / "recv"
+    app = ReceiverApp(root, data, post=post, scanner=scanner)
+    assert app.headline.cget("text") == "Not started"
+    app.vars["main"].set("192.168.1.10:8090"); app.vars["site"].set("Garage"); app.vars["token"].set("k" * 24)
+    app.start()
+    pump_until(root, lambda: "Sending to the main station" in app.headline.cget("text"))
+    pump_until(root, lambda: any(b["readings"] for b in sent))
+    assert "Readings sent: 1" in app.status.cget("text") or app.receiver.sent == 1
+    assert ReceiverSettings.load(data / "receiver.json").main == "http://192.168.1.10:8090"
+    app.on_close()

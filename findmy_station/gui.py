@@ -2,12 +2,16 @@
 
     python -m findmy_station gui           # your tags
     python -m findmy_station gui --demo    # simulated tags, no Bluetooth needed
+    python -m findmy_station receiver-gui  # a receiver at another site
 """
 
 from __future__ import annotations
 
+import asyncio
 import collections
+import secrets
 import sys
+import threading
 import tempfile
 import time
 import tkinter as tk
@@ -176,6 +180,23 @@ class SettingsDialog(_Dialog):
                     ttk.Entry(tab, textvariable=v, width=24).grid(row=r, column=1, sticky="w", padx=(10, 0))
             self.vars[f.key] = v
             rows[f.group] = r + 1
+        if "Sites" in tabs:
+            tab, r = tabs["Sites"], rows["Sites"]
+            self.key_shown = tk.StringVar()
+            bar = ttk.Frame(tab)
+            bar.grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 0))
+            ttk.Button(bar, text="Make a new key", command=self._new_key).pack(side="left")
+            if settings.receiver_token:
+                ttk.Button(bar, text="Show the key", command=lambda: self.key_shown.set(settings.receiver_token)
+                           ).pack(side="left", padx=6)
+            ttk.Entry(tab, textvariable=self.key_shown, width=40, state="readonly").grid(
+                row=r + 1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            ttk.Label(tab, foreground=GREY, wraplength=460, justify="left",
+                      text="Receivers are other PCs at other places that listen for your tags and send what they "
+                           "hear here. Each one needs this key and this station's web page address, so the web "
+                           "page must be on (Web and API tab).").grid(row=r + 2, column=0, columnspan=3, sticky="w",
+                                                                     pady=(6, 0))
+            rows["Sites"] = r + 3
         for g, tab in tabs.items():
             if any(f.secret for f in FIELDS if f.group == g):
                 ttk.Label(tab, text="Hidden fields: leave blank to keep what's set.", foreground=GREY).grid(
@@ -197,6 +218,13 @@ class SettingsDialog(_Dialog):
         if settings.web_password:
             ttk.Checkbutton(lt, text="Turn the login off", variable=self.login_off).grid(row=4, column=0, columnspan=2, sticky="w")
         self.buttons(1, "Save")
+
+    def _new_key(self):
+        key = secrets.token_urlsafe(24)
+        self.vars["receiver_token"].set(key)
+        if "receiver_token" in self.clear:
+            self.clear["receiver_token"].set(False)
+        self.key_shown.set(key)
 
     def on_ok(self):
         new = self.settings.copy()
@@ -263,7 +291,7 @@ class App:
         self._events_key = None
         self._last_event_note = ""
 
-        root.title("Tag station" + (" (demo)" if demo else ""))
+        root.title("BeaconSentinel" + (" (demo)" if demo else ""))
         root.geometry("860x520")
         root.minsize(640, 380)
         self._style()
@@ -318,7 +346,7 @@ class App:
         # Tags
         tab = ttk.Frame(nb, padding=8)
         nb.add(tab, text="Tags")
-        f, self.tags_tree = self._tree(tab, [("Tag", 150), ("Status", 120), ("Since / last seen", 190),
+        f, self.tags_tree = self._tree(tab, [("Tag", 150), ("Status", 120), ("Site", 110), ("Since / last seen", 190),
                                              ("Signal", 160), ("Battery", 80)])
         self.tags_tree.bind("<Double-1>", self.open_tag_page)
         f.pack(fill="both", expand=True)
@@ -338,8 +366,19 @@ class App:
         self.filter.pack(side="left", padx=6)
         self.filter.bind("<<ComboboxSelected>>", lambda e: self._refresh_events(force=True))
         ttk.Button(bar, text="Export CSV…", command=self.export_csv).pack(side="right")
-        f, self.events_tree = self._tree(tab, [("Time", 180), ("Tag", 150), ("Event", 90), ("Detail", 260)])
+        f, self.events_tree = self._tree(tab, [("Time", 180), ("Tag", 150), ("Event", 90), ("Site", 110),
+                                               ("Detail", 260)])
         f.pack(fill="both", expand=True)
+
+        # Sites
+        tab = ttk.Frame(nb, padding=8)
+        nb.add(tab, text="Sites")
+        self.sites_note = ttk.Label(tab, foreground=GREY, wraplength=780, justify="left")
+        self.sites_note.pack(fill="x", pady=(0, 8))
+        f, self.sites_tree = self._tree(tab, [("Site", 160), ("Status", 120), ("Last heard from", 170),
+                                              ("Tags here", 90), ("Readings received", 140), ("Waiting to send", 120)])
+        f.pack(fill="both", expand=True)
+        self._multi = None
 
         # Nearby
         tab = ttk.Frame(nb, padding=8)
@@ -409,7 +448,7 @@ class App:
         if not sel:
             return
         if not self.httpd:
-            messagebox.showinfo("Tag station", "Turn on the status page in Settings to see a page for each tag.",
+            messagebox.showinfo("BeaconSentinel", "Turn on the status page in Settings to see a page for each tag.",
                                 parent=self.root)
             return
         import webbrowser
@@ -421,7 +460,7 @@ class App:
     def _selected_tag(self):
         sel = self.tags_tree.selection()
         if not sel:
-            messagebox.showinfo("Tag station", "Select a tag first.", parent=self.root)
+            messagebox.showinfo("BeaconSentinel", "Select a tag first.", parent=self.root)
             return None
         return sel[0]
 
@@ -474,8 +513,10 @@ class App:
         try:
             now = time.time()
             snap = self.station.snapshot(now)
+            self._refresh_multi(snap)
             self._refresh_tags(snap, now)
             self._refresh_events()
+            self._refresh_sites(snap, now)
             self._refresh_others(snap, now)
             self._refresh_messages()
             self._refresh_headline(snap)
@@ -489,13 +530,15 @@ class App:
             seen.add(name)
             if not t["calibrated"]:
                 row, tag = (name, "Learning its clock" if self.service.calibrating == name else "Waiting to hear it",
-                            "", "", ""), "wait"
+                            "", "", "", ""), "wait"
             elif t["present"]:
                 sig = f"{t['proximity']} (~{t['distance_m']} m)" if t["rssi"] is not None else ""
-                row, tag = (name, "Here", f"since {fmt_time(t['since_ts'], now)}", sig, t["battery"] or ""), "here"
+                row, tag = (name, "Here", t.get("site") or "", f"since {fmt_time(t['since_ts'], now)}", sig,
+                            t["battery"] or ""), "here"
             else:
                 last = f"last seen {fmt_time(t['last_seen_ts'], now)}" if t["last_seen_ts"] else "not seen yet"
-                row, tag = (name, "Away", last, "", t["battery"] or ""), "away"
+                site = f"last at {t['last_site']}" if t.get("last_site") else ""
+                row, tag = (name, "Away", site, last, "", t["battery"] or ""), "away"
             if self.tags_tree.exists(name):
                 self.tags_tree.item(name, values=row, tags=(tag,))
             else:
@@ -522,9 +565,37 @@ class App:
         self._events_key = key
         self.events_tree.delete(*self.events_tree.get_children())
         for r in rows:
+            kind = {"arrived": "here", "left": "away"}.get(r["event"], "")
             self.events_tree.insert("", "end", values=(fmt_time(r["ts"]), r["tag"], r["event"].capitalize(),
-                                                       r["detail"] or ""),
-                                    tags=("here" if r["event"] == "arrived" else "away",))
+                                                       r.get("site") or "", r["detail"] or ""), tags=(kind,))
+
+    def _refresh_multi(self, snap):
+        multi = snap["multi_site"]
+        if multi == self._multi:
+            return
+        self._multi = multi
+        self.tags_tree["displaycolumns"] = [c for c in self.tags_tree["columns"] if multi or c != "Site"]
+        self.events_tree["displaycolumns"] = [c for c in self.events_tree["columns"] if multi or c != "Site"]
+
+    def _refresh_sites(self, snap, now):
+        if not snap["multi_site"]:
+            self.sites_note.config(text="Only this PC is listening. To add receivers at other places, make a "
+                                        "receiver key under Settings… > Sites, turn on the web page, and run "
+                                        "receiver-setup on each other PC.")
+        else:
+            self.sites_note.config(text="This station and the receivers that send to it. A tag is at the site "
+                                        "that hears it most strongly.")
+        self.sites_tree.delete(*self.sites_tree.get_children())
+        for x in snap["sites"]:
+            if x["kind"] == "this station":
+                state, last, tag = "This station", "", "here"
+            elif x["online"]:
+                state, last, tag = "Online", fmt_time(x["last_contact_ts"], now), "here"
+            else:
+                state, last, tag = "Offline", fmt_time(x["last_contact_ts"], now), "alert"
+            got = "" if x.get("readings") is None else f"{x['readings']:,}"
+            self.sites_tree.insert("", "end", values=(x["site"], state, last, x["tags_here"], got,
+                                                      f"{x['queued']:,}" if x.get("queued") else ""), tags=(tag,))
 
     def _refresh_others(self, snap, now):
         self.others_tree.delete(*self.others_tree.get_children())
@@ -564,6 +635,9 @@ class App:
                 sub += f"  ·  Latest: {self._last_event_note}"
             self.subline.config(text=sub)
         page = f"  ·  Status page {self.settings.http}" if self.httpd else ""
+        receivers = [x for x in snap["sites"] if x["kind"] == "receiver"]
+        if receivers:
+            page += f"  ·  Receivers online: {sum(1 for x in receivers if x['online'])} of {len(receivers)}"
         self.statusbar.config(text=f"Bluetooth adverts heard: {snap['adverts']:,}  ·  Log: {self.store.path}{page}")
 
 
@@ -573,4 +647,161 @@ def run_gui(data_dir: Path, demo: bool = False) -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     root = tk.Tk()
     App(root, data_dir, demo=demo)
+    root.mainloop()
+
+
+# ------------------------------------------------------------- receiver window
+class ReceiverApp:
+    """A receiver at another site, in a window: where to send, and how it's going."""
+
+    def __init__(self, root: tk.Tk, data_dir: Path, post=None, scanner=None):
+        from .receiver import Queue, Receiver, ReceiverSettings
+        self.root = root
+        self.path = Path(data_dir) / "receiver.json"
+        self.settings = ReceiverSettings.load(self.path)
+        self.queue = Queue(Path(data_dir) / "receiver-queue.db")
+        self.messages: collections.deque[str] = collections.deque(maxlen=300)
+        kwargs = {"post": post} if post else {}
+        self.receiver = Receiver(self.settings, self.queue, log=self._log, **kwargs)
+        self.scanner = scanner  # async callable(receiver, stop) replacing Bluetooth (tests)
+        self.thread: threading.Thread | None = None
+        self.loop = None
+        self.stop_event = None
+        self.error = ""
+        self._shown = 0
+
+        root.title("BeaconSentinel receiver")
+        root.geometry("620x460")
+        root.minsize(520, 400)
+        frm = ttk.Frame(root, padding=12)
+        frm.pack(fill="both", expand=True)
+        self.headline = ttk.Label(frm, text="Not started", font=("TkDefaultFont", 13, "bold"))
+        self.headline.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.vars = {}
+        fields = (("main", "Main station's web address", "e.g. http://192.168.1.10:8090"),
+                  ("site", "This receiver's site name", "e.g. Garage"),
+                  ("token", "Receiver key", "from the main station's Settings > Sites"),
+                  ("adapter", "Bluetooth adapter (Linux; blank = default)", ""))
+        for r, (key, label, hint) in enumerate(fields, start=1):
+            ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            v = tk.StringVar(value=getattr(self.settings, key))
+            ttk.Entry(frm, textvariable=v, width=34, show="•" if key == "token" else "").grid(
+                row=r, column=1, sticky="w", padx=(10, 0))
+            ttk.Label(frm, text=hint, foreground=GREY).grid(row=r, column=2, sticky="w", padx=(8, 0))
+            self.vars[key] = v
+        bar = ttk.Frame(frm)
+        bar.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 8))
+        self.start_btn = ttk.Button(bar, text="Save and start", command=self.start)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(bar, text="Stop", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=6)
+        self.status = ttk.Label(frm, text="", foreground=GREY)
+        self.status.grid(row=6, column=0, columnspan=3, sticky="w")
+        self.msg_text = tk.Text(frm, height=8, wrap="word", state="disabled", relief="flat")
+        self.msg_text.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+        frm.rowconfigure(7, weight=1)
+        frm.columnconfigure(2, weight=1)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if not self.settings.problems():
+            root.after(200, self.start)
+        root.after(300, self.refresh)
+
+    def _log(self, msg: str) -> None:
+        self.messages.append(f"{datetime.now():%H:%M:%S}  {msg}")
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            return
+        for key, v in self.vars.items():
+            setattr(self.settings, key, v.get().strip())
+        if self.settings.main and "://" not in self.settings.main:
+            self.settings.main = "http://" + self.settings.main
+            self.vars["main"].set(self.settings.main)
+        bad = self.settings.problems()
+        if bad:
+            return messagebox.showerror("Receiver", "Can't start: " + "; ".join(bad) + ".", parent=self.root)
+        self.settings.save(self.path)
+        self.error = ""
+        self.receiver.online = None
+        self.thread = threading.Thread(target=self._thread_main, name="receiver", daemon=True)
+        self.thread.start()
+        self._log(f"Started as {self.settings.site}, sending to {self.settings.main}.")
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+
+    def _thread_main(self):
+        from .receiver import run_receiver
+
+        async def main():
+            self.loop = asyncio.get_running_loop()
+            self.stop_event = asyncio.Event()
+            if self.scanner:
+                self.receiver.start_sending()
+                try:
+                    await self.scanner(self.receiver, self.stop_event)
+                finally:
+                    self.receiver.stop_sending()
+            else:
+                await run_receiver(self.receiver, self.stop_event)
+        try:
+            asyncio.run(main())
+        except BaseException as e:
+            self.error = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+            self._log(self.error)
+
+    def stop(self):
+        if self.loop and self.stop_event:
+            try:
+                self.loop.call_soon_threadsafe(self.stop_event.set)
+            except RuntimeError:
+                pass
+        if self.thread:
+            self.thread.join(20)
+        self._log("Stopped.")
+        self.start_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+
+    def on_close(self):
+        try:
+            self.stop()
+        finally:
+            self.queue.close()
+            self.root.destroy()
+
+    def refresh(self):
+        try:
+            r = self.receiver
+            running = bool(self.thread and self.thread.is_alive())
+            if self.error:
+                self.headline.config(text="Bluetooth isn't working", foreground=RED)
+            elif not running:
+                self.headline.config(text="Stopped", foreground=GREY)
+                if self.thread:
+                    self.start_btn.config(state="normal")
+                    self.stop_btn.config(state="disabled")
+            elif r.online:
+                self.headline.config(text=f"Sending to the main station as {self.settings.site}", foreground=GREEN)
+            elif r.online is False:
+                self.headline.config(text="Can't reach the main station; saving readings", foreground=AMBER)
+            else:
+                self.headline.config(text="Connecting…", foreground=GREY)
+            last = f"  ·  Last sent {fmt_time(r.last_ok)}" if r.last_ok else ""
+            self.status.config(text=f"Find Hub trackers in range: {r.trackers_in_range()}  ·  "
+                                    f"Readings sent: {r.sent:,}  ·  Waiting to send: {self.queue.count():,}{last}")
+            msgs = list(self.messages)
+            new = msgs[self._shown:] if len(msgs) >= self._shown else msgs
+            if new:
+                self.msg_text.config(state="normal")
+                self.msg_text.insert("end", "\n".join(new) + "\n")
+                self.msg_text.see("end")
+                self.msg_text.config(state="disabled")
+            self._shown = len(msgs)
+        finally:
+            self.root.after(REFRESH_MS, self.refresh)
+
+
+def run_receiver_gui(data_dir: Path) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    root = tk.Tk()
+    ReceiverApp(root, data_dir)
     root.mainloop()

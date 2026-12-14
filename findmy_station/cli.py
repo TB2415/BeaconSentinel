@@ -146,7 +146,8 @@ async def _listen(station, seconds, adapter):
 # settings page shows it as fixed.
 RUN_OPTIONS = ["away", "min_rssi", "arrive_hits", "rssi_at_1m", "max_years", "added", "adapter", "http",
                "keep_sightings_days", "keep_events_days", "sighting_every", "log_others", "on_event",
-               "api_token", "cors", "webhook", "webhook_secret", "timezone"]
+               "api_token", "cors", "webhook", "webhook_secret", "timezone", "site_name", "receiver_token",
+               "local_scan"]
 
 
 def run_settings(args, settings_path: Path) -> tuple[Settings, list[str]]:
@@ -208,6 +209,15 @@ def cmd_run(args):
                      "Is another program using it? Pick another port with --http.")
         print(f"Web page on http://{host or '127.0.0.1'}:{port}/"
               + ("" if settings.web_password else " (no login set; run set-password to add one)"), flush=True)
+    if settings.receiver_token:
+        if httpd:
+            print(f"Accepting receivers; this PC's site is {settings.site_name or 'Main'}.", flush=True)
+        else:
+            print("A receiver key is set, but receivers can only connect when the web page is on (--http).",
+                  flush=True)
+    if not settings.local_scan and not settings.receiver_token:
+        print("This PC's Bluetooth is off and no receiver key is set, so nothing will be heard. "
+              "Run receiver-key to make one.", flush=True)
     names = ", ".join(t.name for t in ts.tags)
     print(f"Watching for {names}. Log: {db_path}. Ctrl+C to stop.", flush=True)
 
@@ -249,6 +259,123 @@ def cmd_set_password(args):
     settings.web_user = user
     settings.save(path)
     print(f"Login set for {user}. Saved in {path}; the running station uses it from the next page load.")
+
+
+# ---------------------------------------------------------------- receivers
+def cmd_receiver_key(args):
+    """Make (or show, or remove) the key receivers use to send to this station."""
+    import secrets
+    path = Path(args.data_dir).expanduser() / "settings.json"
+    settings = Settings.load(path)
+    if args.clear:
+        settings.receiver_token = ""
+        settings.save(path)
+        print("Receiver key removed. This station no longer accepts receivers.")
+        return
+    if settings.receiver_token and not args.new:
+        print("This station's receiver key (use it in receiver-setup on each receiver):")
+        print(settings.receiver_token)
+        return
+    settings.receiver_token = secrets.token_urlsafe(24)
+    settings.save(path)
+    print("New receiver key (receivers using an older key stop until you give them this one):" if args.new
+          else "Receiver key made. Use it in receiver-setup on each receiver:")
+    print(settings.receiver_token)
+    print(f"Saved in {path}. A running station uses it from the next request; "
+          "receivers also need the station's web page on (--http).")
+
+
+def _receiver_paths(args):
+    d = Path(args.data_dir).expanduser()
+    return d / "receiver.json", d / "receiver-queue.db"
+
+
+def _receiver_settings(args):
+    from .receiver import ReceiverSettings
+    path, _ = _receiver_paths(args)
+    s = ReceiverSettings.load(path)
+    for key in ("main", "site", "adapter", "send_every"):
+        val = getattr(args, key, None)
+        if val not in (None, ""):
+            setattr(s, key, val)
+    tok = getattr(args, "token", None) or os.environ.get("FINDMY_RECEIVER_TOKEN")
+    if tok:
+        s.token = tok
+    return s
+
+
+def cmd_receiver_setup(args):
+    """Ask for the main station's address, this site's name and the receiver
+    key, test them, and save them for `receiver`."""
+    import getpass
+    from .receiver import Queue, Receiver
+    path, queue_path = _receiver_paths(args)
+    s = _receiver_settings(args)
+    if not args.main:
+        s.main = input(f"Main station's web address [{s.main or 'e.g. http://192.168.1.10:8090'}]: ").strip() or s.main
+    if s.main and "://" not in s.main:
+        s.main = "http://" + s.main
+    if not args.site:
+        s.site = input(f"This receiver's site name [{s.site or 'e.g. Garage'}]: ").strip() or s.site
+    if not (args.token or os.environ.get("FINDMY_RECEIVER_TOKEN")):
+        tok = getpass.getpass("Receiver key (from receiver-key on the main station; Enter keeps the saved one): ").strip()
+        s.token = tok or s.token
+    bad = s.problems()
+    if bad:
+        sys.exit("Not saved: " + "; ".join(bad) + ".")
+    s.save(path)
+    print(f"Saved in {path}.")
+    q = Queue(queue_path)
+    r = Receiver(s, q, log=lambda m: None)
+    if r.send_once():
+        print(f"The main station accepted this receiver as {s.site}. Start it with: python -m findmy_station receiver")
+    else:
+        print(f"Saved, but the test didn't work: {r.last_error}.")
+        print("Check the address and key, that the main station runs with --http and a receiver key, "
+              "and that its firewall lets this PC in. Then run receiver-setup again.")
+    q.close()
+
+
+def cmd_receiver(args):
+    """Listen at this site and send what's heard to the main station."""
+    from .receiver import Queue, Receiver, run_receiver
+    path, queue_path = _receiver_paths(args)
+    s = _receiver_settings(args)
+    bad = s.problems()
+    if bad:
+        sys.exit("Can't start: " + "; ".join(bad) + ". Run receiver-setup first.")
+    log = lambda m: print(m, flush=True)
+    q = Queue(queue_path)
+    r = Receiver(s, q, log=log)
+    waiting = q.count()
+    print(f"Receiver {s.site}: listening and sending to {s.main} every {s.send_every:g} s"
+          + (f" ({waiting:,} readings waiting from before)" if waiting else "") + ". Ctrl+C to stop.", flush=True)
+
+    async def main():
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        try:
+            loop.add_signal_handler(signal.SIGTERM, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass  # Windows
+        await run_receiver(r, stop)
+
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        q.close()
+
+
+def cmd_receiver_gui(args):
+    try:
+        from .gui import run_receiver_gui
+    except ImportError as e:
+        if "tkinter" in str(e).lower():
+            sys.exit("The window needs Tkinter. On Debian, Ubuntu or Raspberry Pi OS: sudo apt install python3-tk")
+        raise
+    run_receiver_gui(Path(args.data_dir).expanduser())
 
 
 # --------------------------------------------------------------------- scan
@@ -383,7 +510,35 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--rssi-at-1m", type=float, help="RSSI your tag gives at 1 m (default -60)")
     run.add_argument("--max-years", type=float, help="how far back to search the tag's clock (default 3)")
     run.add_argument("--added", help="date the tags were added to your account, YYYY-MM-DD; speeds up calibration")
+    run.add_argument("--site-name", help="this PC's site name, shown when receivers send to it (default Main)")
+    run.add_argument("--receiver-token", default=os.environ.get("FINDMY_RECEIVER_TOKEN"),
+                     help="accept receivers that send this key (or set FINDMY_RECEIVER_TOKEN); "
+                          "usually made with receiver-key instead")
+    run.add_argument("--no-local-scan", dest="local_scan", action="store_const", const=False, default=None,
+                     help="don't use this PC's Bluetooth; only receivers feed it")
     run.set_defaults(func=cmd_run)
+
+    rk = sub.add_parser("receiver-key", help="make or show the key receivers use to send to this station")
+    rk.add_argument("--new", action="store_true", help="replace the key (receivers then need the new one)")
+    rk.add_argument("--clear", action="store_true", help="remove the key and stop accepting receivers")
+    rk.set_defaults(func=cmd_receiver_key)
+
+    def recv_opts(x):
+        x.add_argument("--main", help="the main station's web address, e.g. http://192.168.1.10:8090")
+        x.add_argument("--site", help="this receiver's site name, e.g. Garage")
+        x.add_argument("--token", help="the receiver key (better: FINDMY_RECEIVER_TOKEN, or let setup ask)")
+        x.add_argument("--adapter", help="Linux only: Bluetooth adapter, e.g. hci1")
+        x.add_argument("--send-every", type=float, help="seconds between sends (default 5)")
+
+    rs = sub.add_parser("receiver-setup", help="on another PC: set up a receiver that sends to the main station")
+    recv_opts(rs)
+    rs.set_defaults(func=cmd_receiver_setup)
+
+    rr = sub.add_parser("receiver", help="on another PC: listen and send to the main station (no keys needed)")
+    recv_opts(rr)
+    rr.set_defaults(func=cmd_receiver)
+
+    sub.add_parser("receiver-gui", help="on another PC: the receiver in a window").set_defaults(func=cmd_receiver_gui)
 
     sp = sub.add_parser("set-password", help="set the login for the web pages (turns on the settings page)")
     sp.add_argument("--username", help="default: the current one, or admin")

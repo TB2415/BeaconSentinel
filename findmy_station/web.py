@@ -17,8 +17,14 @@ no login is set, otherwise it needs a signed-in browser session.
   GET /api/events            arrivals/departures; filters below
   GET /api/events.csv        the same as CSV
   GET /api/sightings         signal readings; ?tag= ?since= ?until= ?limit=
+  GET /api/sites             this station and its receivers, online or not
 
-/api/events filters: tag, event (arrived|left), since, until (Unix seconds or
+Receivers (other PCs at other sites, see receiver.py) send what they hear to
+  POST /api/receiver         with "Authorization: Bearer <receiver key>"
+It is off until a receiver key is set, and that key only lets a receiver send
+readings: it can't read anything.
+
+/api/events filters: tag, event (arrived|left|moved), site, since, until (Unix seconds or
 ISO date/time), limit (default 200, max 5000), after_id (returns events with
 a higher id, oldest first: poll with the last id you stored to sync).
 
@@ -78,21 +84,52 @@ def _status(t: dict) -> tuple[str, str]:
     return '<span class="away">away</span>', dt(t.get("last_seen_ts")) or "never"
 
 
-def _tag_row(t: dict) -> str:
+def _site_cell(t: dict) -> str:
+    if t.get("site"):
+        return html.escape(t["site"])
+    if t.get("last_site") and t["calibrated"]:
+        return f"<span class='muted'>last at {html.escape(t['last_site'])}</span>"
+    return ""
+
+
+def _tag_row(t: dict, sites: bool = False) -> str:
     e = html.escape
     status, when = _status(t)
     sig = f'{t["rssi"]} dBm, {t["proximity"]}' if t["present"] and t["rssi"] is not None else ""
-    return (f"<tr><td>{_tag_link(t['name'])}</td><td>{status}</td><td>{e(when)}</td>"
+    site = f"<td>{_site_cell(t)}</td>" if sites else ""
+    return (f"<tr><td>{_tag_link(t['name'])}</td><td>{status}</td>{site}<td>{e(when)}</td>"
             f"<td>{e(sig)}</td><td>{e(t['battery'] or '')}</td></tr>")
 
 
-def _event_rows(ev: list[dict], show_tag: bool = True) -> str:
+def _event_rows(ev: list[dict], show_tag: bool = True, show_site: bool = False) -> str:
     e = html.escape
     out = []
     for x in ev:
         tag = f"<td>{_tag_link(x['tag'])}</td>" if show_tag else ""
-        out.append(f"<tr><td>{e(dt(x['ts']))}</td>{tag}<td>{e(x['event'])}</td><td>{e(x['detail'] or '')}</td></tr>")
-    return "".join(out) or f'<tr><td colspan="{4 if show_tag else 3}" class="muted">Nothing logged yet.</td></tr>'
+        site = f"<td>{e(x.get('site') or '')}</td>" if show_site else ""
+        out.append(f"<tr><td>{e(dt(x['ts']))}</td>{tag}<td>{e(x['event'])}</td>{site}<td>{e(x['detail'] or '')}</td></tr>")
+    cols = 3 + show_tag + show_site
+    return "".join(out) or f'<tr><td colspan="{cols}" class="muted">Nothing logged yet.</td></tr>'
+
+
+def _sites_table(sites: list[dict]) -> str:
+    e = html.escape
+    rows = []
+    for x in sites:
+        if x["kind"] == "this station":
+            state, last = "<span class='here'>this station</span>", ""
+        elif x["online"]:
+            state, last = "<span class='here'>online</span>", dt(x["last_contact_ts"])
+        else:
+            state, last = "<span class='err'>offline</span>", dt(x["last_contact_ts"])
+        waiting = f"{x['queued']:,}" if x.get("queued") else ""
+        got = "" if x.get("readings") is None else f"{x['readings']:,}"
+        rows.append(f"<tr><td>{e(x['site'])}</td><td>{state}</td><td>{e(last)}</td><td>{x['tags_here']}</td>"
+                    f"<td>{got}</td><td>{waiting}</td></tr>")
+    if not rows:
+        rows.append("<tr><td colspan='6' class='muted'>No receivers have connected yet.</td></tr>")
+    return ("<h2>Sites</h2><table><tr><th>Site</th><th>Status</th><th>Last heard from</th><th>Tags here</th>"
+            "<th>Readings received</th><th>Waiting to send</th></tr>" + "".join(rows) + "</table>")
 
 
 def parse_time(value: str | None) -> float | None:
@@ -159,6 +196,7 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
     locked = set(locked)
     sessions = Sessions()
     throttle = Throttle()
+    receiver_throttle = Throttle()
     lock = threading.Lock()
     state = {"mtime": None, "login": (settings.web_user, settings.web_password), "restart": []}
 
@@ -174,6 +212,9 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                     state["mtime"] = m
                     disk = Settings.load(Path(settings_path))
                     settings.web_user, settings.web_password = disk.web_user, disk.web_password
+                    if "receiver_token" not in locked:  # `receiver-key` while we run
+                        settings.receiver_token = disk.receiver_token
+                        station.accept_receivers = bool(disk.receiver_token)
             login = (settings.web_user, settings.web_password)
             if login != state["login"]:
                 state["login"] = login
@@ -240,7 +281,7 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                        status, refresh=False, sess=self._session())
 
         def _nav(self, sess) -> str:
-            if not settings.web_password:
+            if not settings.web_password or not sess:
                 return ""
             out = "<nav><a href='/'>Dashboard</a><a href='/settings'>Settings</a>"
             if sess:
@@ -335,6 +376,8 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
             url = urlparse(self.path)
             path = url.path.rstrip("/") or "/"
             refresh_login()
+            if path == "/api/receiver":
+                return self._receiver_post()
             origin = self.headers.get("Origin")
             if origin and origin != "null" and urlparse(origin).netloc != self.headers.get("Host", ""):
                 return self._error(403, "That form came from another site.")
@@ -365,6 +408,39 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                 if action == "tag":
                     return self._tag_action(form, sess)
             return self._error(404, "not found")
+
+        # -------------------------------------------------------- receivers
+        def _receiver_post(self):
+            def answer(status, msg, extra=None):
+                return self._send(json.dumps({"error": msg}).encode(), "application/json", status, extra)
+            key = settings.receiver_token
+            if not key:
+                return answer(403, "this station isn't accepting receivers; set a receiver key on it first")
+            who = self._who()
+            if receiver_throttle.blocked(who):
+                return answer(429, "too many tries with a wrong key; wait 10 minutes")
+            got = self.headers.get("Authorization", "")
+            got = got[7:].strip() if got.lower().startswith("bearer ") else ""
+            if not got or not hmac.compare_digest(got.encode(), key.encode()):
+                receiver_throttle.fail(who)
+                return answer(401, "wrong receiver key", {"WWW-Authenticate": "Bearer"})
+            receiver_throttle.ok(who)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if not 0 < n <= 4_000_000:
+                return answer(413 if n > 0 else 400, "send a JSON body of at most 4 MB")
+            try:
+                body = json.loads(self.rfile.read(n))
+                if not isinstance(body, dict):
+                    raise ValueError("send a JSON object")
+                result = station.receive(body.get("site"), body.get("readings", []), sent=body.get("sent"),
+                                         address=who, version=body.get("version", ""),
+                                         queued=body.get("queued", 0))
+            except ValueError as err:
+                return answer(400, str(err))
+            return self._json(result)
 
         # ----------------------------------------------------------- login
         def _login_page(self, nxt, error: str = "", status: int = 200):
@@ -594,19 +670,22 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
 
         def _event_filters(self, q):
             ev = q.get("event") or None
-            if ev and ev.lower() not in ("arrived", "left"):
-                raise ValueError("event must be arrived or left")
+            if ev and ev.lower() not in ("arrived", "left", "moved"):
+                raise ValueError("event must be arrived, left or moved")
             after = q.get("after_id")
             try:
                 after = int(after) if after not in (None, "") else None
             except ValueError:
                 raise ValueError("after_id must be a whole number") from None
             return dict(since=parse_time(q.get("since")) or 0, until=parse_time(q.get("until")),
-                        tag=q.get("tag") or None, event=ev, after_id=after, limit=self._limit(q))
+                        tag=q.get("tag") or None, event=ev, after_id=after, limit=self._limit(q),
+                        site=q.get("site") or None)
 
         def _api(self, path, q):
             if path == "/api/status":
                 return self._json(station.snapshot())
+            if path == "/api/sites":
+                return self._json(station.sites())
             if path == "/api/info":
                 info = {"version": __version__, "uptime_s": int(time.time() - started),
                         "adverts_heard": station.adverts, "tags": len(station.tag_store.tags)}
@@ -650,7 +729,8 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
             snap = station.snapshot()
             tag = q.get("tag") or ""
             kind = q.get("event") or ""
-            if kind not in ("", "arrived", "left"):
+            multi = snap["multi_site"]
+            if kind not in ("", "arrived", "left") + (("moved",) if multi else ()):
                 kind = ""
             limit = self._limit(q, 50)
             ev = store.events(tag=tag or None, event=kind or None, limit=limit) if store else []
@@ -661,7 +741,8 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                            for n in names)
             kinds = "".join(f'<option value="{v}"{" selected" if v == kind else ""}>{label}</option>'
                             for v, label in (("", "Arrivals and departures"), ("arrived", "Arrivals only"),
-                                             ("left", "Departures only")))
+                                             ("left", "Departures only"))
+                            + ((("moved", "Moves between sites only"),) if multi else ()))
             sizes = "".join(f'<option{" selected" if n == limit else ""}>{n}</option>' for n in (50, 200, 1000))
             csv_q = urlencode({k: v for k, v in (("tag", tag), ("event", kind)) if v})
             csv_link = "" if not self._api_allowed() else f' <a href="/api/events.csv?{e(csv_q)}">Download CSV</a>'
@@ -673,18 +754,21 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
             body = banner + (
                 f"<h2>Tags</h2><p class='muted'>{here} of {len(snap['tags'])} here. "
                 f"Click a tag for its details.</p>"
-                "<table><tr><th>Tag</th><th>Status</th><th>Since / last seen</th><th>Signal</th><th>Battery</th></tr>"
-                + "".join(_tag_row(t) for t in snap["tags"]) + "</table>"
-                "<h2>Arrivals and departures</h2>"
+                "<table><tr><th>Tag</th><th>Status</th>" + ("<th>Site</th>" if multi else "")
+                + "<th>Since / last seen</th><th>Signal</th><th>Battery</th></tr>"
+                + "".join(_tag_row(t, multi) for t in snap["tags"]) + "</table>"
+                + (_sites_table(snap["sites"]) if multi else "")
+                + "<h2>Arrivals and departures</h2>"
                 f'<form method="get"><select name="tag" onchange="this.form.submit()"><option value="">All tags</option>{opts}</select> '
                 f'<select name="event" onchange="this.form.submit()">{kinds}</select> '
                 f'<select name="limit" onchange="this.form.submit()">{sizes}</select> '
                 f'<noscript><button>Show</button></noscript>{csv_link}</form>'
-                "<table><tr><th>Time</th><th>Tag</th><th>Event</th><th>Detail</th></tr>"
-                + _event_rows(ev) + "</table>"
+                "<table><tr><th>Time</th><th>Tag</th><th>Event</th>" + ("<th>Site</th>" if multi else "")
+                + "<th>Detail</th></tr>"
+                + _event_rows(ev, show_site=multi) + "</table>"
                 f"<p class='muted'>Updated {e(dt(time.time()))}. Other Find Hub trackers in range: "
                 f"{len(snap['other_trackers'])}.</p>")
-            self._html("Tag station", body, sess=sess)
+            self._html("BeaconSentinel", body, sess=sess)
 
         def _tag_page(self, name, sess=None):
             e = html.escape
@@ -700,6 +784,14 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                 rows.append(("Last seen", e(when)))
                 if info.get("last_seen_ts"):
                     rows.append(("Away for", e(_fmt_duration(now - info["last_seen_ts"]))))
+            multi = station.multi_site
+            if multi and info.get("site"):
+                rows.append(("Site", e(info["site"])))
+            elif multi and info.get("last_site") and info["calibrated"]:
+                rows.append(("Last at", e(info["last_site"])))
+            if multi and info.get("heard_at"):
+                rows.append(("Heard by", "<br>".join(
+                    e(f"{h['site']}: {h['rssi']} dBm, {h['seconds_ago']} s ago") for h in info["heard_at"])))
             if info["present"] and info["rssi"] is not None:
                 rows.append(("Signal", e(f"{info['rssi']} dBm, about {info['distance_m']} m ({info['proximity']})")))
             if info["battery"]:
@@ -718,12 +810,15 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                 if st["first_logged_ts"]:
                     rows.append(("First logged", e(dt(st["first_logged_ts"]))))
                 ev = store.events(tag=info["name"], limit=100)
-                ev_html = ("<h3>Arrivals and departures</h3><table><tr><th>Time</th><th>Event</th><th>Detail</th></tr>"
-                           + _event_rows(ev, show_tag=False) + "</table>")
+                ev_html = ("<h3>Arrivals and departures</h3><table><tr><th>Time</th><th>Event</th>"
+                           + ("<th>Site</th>" if multi else "") + "<th>Detail</th></tr>"
+                           + _event_rows(ev, show_tag=False, show_site=multi) + "</table>")
                 sig = store.sightings(tag=info["name"], limit=20)
                 if sig:
-                    sig_html = ("<h3>Recent signal readings</h3><table><tr><th>Time</th><th>Signal</th><th>Battery</th></tr>"
+                    sig_html = ("<h3>Recent signal readings</h3><table><tr><th>Time</th>"
+                                + ("<th>Site</th>" if multi else "") + "<th>Signal</th><th>Battery</th></tr>"
                                 + "".join(f"<tr><td>{e(dt(s['ts']))}</td>"
+                                          + (f"<td>{e(s['site'] or '')}</td>" if multi else "") +
                                           f"<td>{'' if s['rssi'] is None else str(round(s['rssi'])) + ' dBm'}</td>"
                                           f"<td>{e(s['battery'] or '')}</td></tr>" for s in sig) + "</table>")
             body = (f"<p><a href='/'>&larr; All tags</a></p><h2>{e(info['name'])}</h2>"

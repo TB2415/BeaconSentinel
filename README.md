@@ -1,7 +1,7 @@
-# Find Hub tag station
+# BeaconSentinel
 
 A small Python program for a PC with Bluetooth that watches for **your own Google
-Find Hub tags** (the network formerly called Find My Device: Tested on Pixel Tag, Chipolo CARD, Chipolo CARD Point, Chipolo ONE Point, Pebblebee Card, Pebblebee Clip, and Moto Tag, ) and logs when each one **arrives** and **leaves**, in a desktop window or as a background service. Tags still work on Google Find Hub.
+Find Hub tags** (the network formerly called Find My Device: Tested on Pixel Tag, Chipolo CARD, Chipolo CARD Point, Chipolo ONE Point, Pebblebee Card, Pebblebee Clip, and Moto Tag) and logs when each one **arrives** and **leaves**, in a desktop window or as a background service. Tags still work on Google Find Hub.
 
 ```
 2026-12-10T08:02:14-05:00  Keys                 ARRIVED  rssi -61 dBm
@@ -89,7 +89,7 @@ stops matching after a battery swap or reset, recalibrate it.
 Python 3.10 or newer.
 
 ```bash
-cd findmy-tracker
+cd BeaconSentinel
 python3 -m venv .venv
 . .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -106,7 +106,7 @@ that keeps working as before; this station adds its own arrive-and-leave log alo
 
 ## Use from the command line
 
-Run every command from the `findmy-tracker` folder.
+Run every command from the project folder.
 
 ```bash
 # 1. Add your tags from the file tools/export_keys.py wrote (see above),
@@ -152,7 +152,7 @@ line short (`--http` is usually enough) and change the rest on the page.
 | `--min-rssi` | -100 | ignore sightings weaker than this. Raise to e.g. `-80` to count only tags in the same room as the PC |
 | `--arrive-hits` | 2 | sightings within a minute needed before a tag counts as **arrived** |
 | `--rssi-at-1m` | -60 | what your tag reads at 1 m from this PC; set it from `scan` to make distances less wrong |
-| `--on-event CMD` | – | run a command on each arrival/departure, with `FINDMY_TAG`, `FINDMY_EVENT`, `FINDMY_TIME`, `FINDMY_RSSI` set (e.g. to send a message) |
+| `--on-event CMD` | – | run a command on each arrival/departure, with `FINDMY_TAG`, `FINDMY_EVENT`, `FINDMY_TIME`, `FINDMY_RSSI`, `FINDMY_SITE` set (e.g. to send a message) |
 | `--adapter hci1` | – | Linux: pick a Bluetooth adapter |
 | `--data-dir` | `~/.findmy-station` | where `tags.json` (keys) and `station.db` (log) live |
 | `--timezone` | this computer's | show times in this zone, e.g. `America/New_York` for EST/EDT (or set `FINDMY_TIMEZONE`) |
@@ -165,6 +165,9 @@ line short (`--http` is usually enough) and change the rest on the page.
 | `--log-others` | off | also log anonymous sightings of trackers that aren't yours |
 | `--sighting-every` | 30 | store at most one signal reading per tag per this many seconds |
 | `--max-years`, `--added` | 3, – | how far back calibration searches; the date you added the tags speeds it up |
+| `--site-name` | Main | this PC's site name, when receivers send to it |
+| `--receiver-token` | – | accept receivers that send this key (or set `FINDMY_RECEIVER_TOKEN`; usually made with `receiver-key`) |
+| `--no-local-scan` | – | don't use this PC's Bluetooth; only receivers feed it |
 
 ### Log storage
 
@@ -211,6 +214,8 @@ or in the window under **Settings… > Web login**. A running station picks it u
 on the next page load; no restart is needed. Change it later on the settings
 page.
 
+![Sign-in page](docs/web-login.png)
+
 - The password is stored only as a salted PBKDF2-SHA256 hash in `settings.json`
   (readable only by the station's user).
 - Signing in sets a cookie that lasts until you sign out, 7 days without a
@@ -243,7 +248,7 @@ python -m findmy_station gui --demo     # try it with simulated tags first, no B
 - **Arrivals and departures**: the log, filterable by tag, with **Export CSV…**.
 - **Other trackers nearby**: Find Hub trackers that aren't yours, flagged when one is separated from its owner.
 - **Messages**: calibration progress and Bluetooth problems.
-- **Settings…**: every setting, in tabs (Detection, Log, Web and API, Advanced), plus the **Web login**
+- **Settings…**: every setting, in tabs (Detection, Log, Web and API, Sites, Advanced), plus the **Web login**
   tab for the web pages' username and password. They are saved in `~/.findmy-station/settings.json`.
 
 ![Log tab](docs/window-log.png)
@@ -274,8 +279,10 @@ All read-only JSON. Keys, the token and the password are never included.
 | `GET /api/events` | arrivals/departures, newest first |
 | `GET /api/events.csv` | the same as a CSV file |
 | `GET /api/sightings` | signal readings, newest first |
+| `GET /api/sites` | this station and its receivers: online or not, last heard from, tags at each |
 
-`/api/events` and `/api/events.csv` take `tag`, `event` (`arrived` or `left`),
+`/api/events` and `/api/events.csv` take `tag`, `event` (`arrived`, `left` or
+`moved`), `site`,
 `since` and `until` (Unix seconds or e.g. `2026-12-10T08:00`), `limit`
 (default 200, max 5000) and `after_id`. `/api/sightings` takes `tag`, `since`,
 `until` and `limit`.
@@ -290,7 +297,7 @@ curl -H "Authorization: Bearer $TOKEN" "http://station.lan:8090/api/events?tag=K
 
 ```json
 {"id": 41, "ts": 1765400000.0, "time": "2026-12-10T15:53:20-05:00", "tag": "Keys",
- "event": "left", "rssi": -82, "detail": "present for 2h 4m"}
+ "event": "left", "rssi": -82, "detail": "present for 2h 4m", "site": "Main"}
 ```
 
 ### Webhook (push instead of polling)
@@ -335,6 +342,107 @@ sudo -u YOUR_USER /opt/findmy-tracker/.venv/bin/python -m findmy_station set-pas
 Settings changed on the web page apply at once, except the Bluetooth adapter and
 the web page address, which need `sudo systemctl restart findmy-station`.
 
+## More than one PC: receivers at other places
+
+One station covers about one building. To cover more places (a garage, a
+shop, a second house), run a **receiver** on a PC at each one. Receivers listen
+and send what they hear to the **main station**, which keeps the tag keys, the
+log and the web pages. You can still run everything on one PC; nothing changes
+until you set a receiver key.
+
+```
+ Garage PC (receiver) ──┐
+                        ├──>  main station: keys, log, dashboard, API
+ Shop PC (receiver)  ───┘     (and its own Bluetooth, as the site "Main")
+```
+
+- **Receivers hold no keys.** A receiver can't tell whose tags it hears. It
+  sends each Find Hub advertisement (the rotating identifier, the signal
+  strength and the time) with its site name; the main station works out which
+  tag it was. A lost or stolen receiver gives nobody your keys.
+- **Each tag is at the site that hears it most strongly.** When two sites hear
+  it, the current site keeps it unless another is 5 dB stronger (a setting), so
+  it doesn't flip back and forth. A change is logged as **moved**, with
+  "from Garage to Shop". A tag is *here* while any site hears it, and *left*
+  when none has heard it for the away time.
+- **Offline receivers catch up.** If a receiver can't reach the main station,
+  it keeps its readings in a small local file (up to 7 days) and sends them
+  when it can. While a receiver is offline, the tags it last had keep their
+  status for up to an hour (silence from a dead network link isn't the tag
+  leaving). Readings that arrive late fill in the log and the time a tag was
+  last heard, but arrivals and moves are only worked out live.
+- **Clocks.** The main station corrects for a receiver's clock being off.
+
+### Set up the main station
+
+```bash
+python -m findmy_station receiver-key        # makes the key receivers use; prints it
+```
+
+or in the window under **Settings… > Sites > Make a new key** (or on the web
+settings page, under Sites). The station's web page must be on (`--http
+0.0.0.0:8090`), because receivers send to it. Give the main station's own site
+a name there too (default **Main**). A running station picks up a new key
+without a restart. A main station with no Bluetooth of its own (a server in a
+cupboard) can run with `--no-local-scan`, or untick **Listen with this PC's
+Bluetooth**.
+
+The dashboard then shows a **Site** column, a **Sites** table (each receiver:
+online or offline, when it was last heard from, tags there, readings received,
+readings still waiting to be sent) and a filter for moves. Each tag's page
+shows which sites hear it and how strongly.
+
+### Set up a receiver
+
+On each other PC, install the same way as above (Python, this folder, `pip
+install -r requirements.txt`). No tags, no keys. Then:
+
+```bash
+python -m findmy_station receiver-setup      # asks for the main station's address, a site name and the key, and tests them
+python -m findmy_station receiver            # run it
+```
+
+Or use the window, which does both and shows how it's going:
+
+```bash
+python -m findmy_station receiver-gui        # Windows without a console window: pythonw -m findmy_station receiver-gui
+```
+
+Each receiver needs its own site name. The main station's firewall must let
+the receivers reach its web port.
+
+A receiver as a Linux service (`/etc/systemd/system/beaconsentinel-receiver.service`,
+after running `receiver-setup` as `YOUR_USER`):
+
+```ini
+[Unit]
+Description=BeaconSentinel receiver
+After=bluetooth.target network-online.target
+Wants=bluetooth.target network-online.target
+
+[Service]
+User=YOUR_USER
+WorkingDirectory=/opt/findmy-tracker
+ExecStart=/opt/findmy-tracker/.venv/bin/python -m findmy_station receiver
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+On Windows, open the receiver window at sign-in: put a shortcut to
+`pythonw -m findmy_station receiver-gui` (started in this folder) in the
+Startup folder (Win+R, `shell:startup`).
+
+### Receivers over the internet
+
+The receiver key travels with every request. On your own network that's fine;
+between buildings over the internet, connect the PCs with a VPN (WireGuard,
+Tailscale) or put the main station behind HTTPS (Caddy, nginx) and give
+receivers the `https://` address. Don't open the main station's port to the
+internet as plain HTTP.
+
 ## Limits, plainly
 
 - **Your tags only, and only with their keys.** Without a key the station can
@@ -352,6 +460,9 @@ the web page address, which need `sudo systemctl restart findmy-station`.
   adapter must support it to hear them. Most current tags use the 160-bit form.
 - **Battery level** comes from the masked flags byte. Google publishes no test
   values for that step, so treat the battery reading as best effort.
+- **Sites are "which PC hears it best", not a map.** Two receivers close
+  together, or one with a better antenna, will take tags from each other. Space
+  them out, and raise the switching margin if tags move back and forth.
 - **Clock drift.** Matching allows about ±50 minutes and re-centres on every
   match, so a station that runs continuously stays in step. A tag that has been
   away for months may need `calibrate --tag NAME`.
@@ -374,7 +485,8 @@ The tests cover the curve maths (checked against the `ecdsa` and
 `cryptography` libraries), identifier generation and rotation, advertisement
 parsing, flag decoding, matching with clock drift, calibration, the
 arrive/leave logic, the SQLite log, the event hook, the web pages, login and
-settings page, and the desktop window. They
+settings page, receivers and sites (strongest site, moves, offline catch-up,
+the network link), and both windows. They
 cannot exercise a real Bluetooth radio, and Google publishes no official
 identifier test values, so the first real check is your own tags: if
 `calibrate` matches them, the identifier maths is right.
@@ -392,6 +504,7 @@ findmy_station/
   proximity.py   signal strength to distance bands
   station.py     ties it together
   scanner.py     Bluetooth input (bleak)
+  receiver.py    a receiver at another site: listens, queues and sends to the main station
   storage.py     SQLite log, filters, stats, retention and CSV export
   web.py         dashboard, tag pages, settings page, login and JSON API
   auth.py        password hashing, sign-in sessions and lockout
@@ -407,8 +520,12 @@ tools/
 ## Security notes
 
 - `tags.json` holds your tags' identity keys and `settings.json` holds the API
-  token, webhook secret and login hash. Both are written readable only by
+  token, webhook secret, receiver key and login hash. On a receiver,
+  `receiver.json` holds the receiver key. All are written readable only by
   their owner. Don't commit them or share them: anyone with a tag's key can
   follow that tag. The included `.gitignore` leaves them out.
+- The receiver key only lets a PC send readings to the main station; it can't
+  read the log or change anything. If a receiver is lost, make a new key with
+  `receiver-key --new` and give it to the others.
 - Found a security problem? Please report it privately to the maintainer
   rather than in a public issue.

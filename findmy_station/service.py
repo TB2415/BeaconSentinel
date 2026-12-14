@@ -41,6 +41,10 @@ class Settings:
     timezone: str = ""           # e.g. America/New_York; blank = this computer's zone
     web_user: str = ""           # web page login; no login while web_password is empty
     web_password: str = ""       # PBKDF2 hash, never the password itself
+    local_scan: bool = True      # listen with this PC's own Bluetooth
+    site_name: str = "Main"      # this PC's site, when receivers at other sites send to it
+    receiver_token: str = ""     # receivers send this key; blank = don't accept receivers
+    site_switch_db: float = 5.0  # a tag changes site when another hears it this much stronger
 
     @classmethod
     def load(cls, path: Path) -> "Settings":
@@ -88,6 +92,7 @@ FIELDS = [
     Field("arrive_within", "...within this many seconds", float, "Detection"),
     Field("rssi_at_1m", "Signal at 1 m from this PC, for distances (dBm)", float, "Detection"),
     Field("adapter", "Bluetooth adapter (Linux, e.g. hci1; blank = default)", str, "Detection", restart=True),
+    Field("local_scan", "Listen with this PC's Bluetooth", bool, "Detection", restart=True),
     Field("timezone", "Time zone (e.g. America/New_York; blank = this computer's)", str, "Log"),
     Field("keep_events_days", "Keep arrivals and departures for (days, 0 = forever)", float, "Log"),
     Field("keep_sightings_days", "Keep signal readings for (days, 0 = forever)", float, "Log"),
@@ -98,6 +103,9 @@ FIELDS = [
     Field("cors", "Browser app allowed to call the API (e.g. http://erp.lan)", str, "Web and API"),
     Field("webhook", "Send each arrival and departure to (URL)", str, "Web and API"),
     Field("webhook_secret", "Webhook signing secret", str, "Web and API", secret=True),
+    Field("receiver_token", "Receiver key (blank = don't accept receivers)", str, "Sites", secret=True),
+    Field("site_name", "This station's site name", str, "Sites"),
+    Field("site_switch_db", "Move a tag to another site when it hears it stronger by (dB)", float, "Sites"),
     Field("on_event", "Command to run on each arrival and departure", str, "Advanced", web=False),
     Field("max_years", "Search tag clocks back this many years", float, "Advanced"),
     Field("added", "Date tags were added to the account (YYYY-MM-DD)", str, "Advanced"),
@@ -118,7 +126,7 @@ def parse_field(key: str, raw) -> object:
         except ValueError:
             raise ValueError("enter a number" if f.type is float else "enter a whole number") from None
         if key in ("keep_events_days", "keep_sightings_days", "sighting_every", "away", "arrive_within",
-                   "max_years") and v < 0:
+                   "max_years", "site_switch_db") and v < 0:
             raise ValueError("can't be negative")
         if key == "arrive_hits" and v < 1:
             raise ValueError("must be at least 1")
@@ -129,6 +137,11 @@ def parse_field(key: str, raw) -> object:
             raise ValueError("use a port, or address:port, e.g. 0.0.0.0:8090")
     if key in ("webhook", "cors") and raw and not raw.lower().startswith(("http://", "https://")):
         raise ValueError("must start with http:// or https://")
+    if key == "site_name":
+        from .station import clean_site_name
+        return clean_site_name(raw) if raw else "Main"
+    if key == "receiver_token" and raw and len(raw) < 16:
+        raise ValueError("use at least 16 characters (the receiver-key command makes one)")
     if key == "added" and raw:
         try:
             datetime.fromisoformat(raw)
@@ -156,6 +169,9 @@ def apply_settings(station: Station, current: Settings, new: Settings, log=print
     p.arrive_hits, p.arrive_within = current.arrive_hits, current.arrive_within
     station.rssi_at_1m = current.rssi_at_1m
     station.log_others = current.log_others
+    station.site = current.site_name or "Main"
+    station.site_switch_db = current.site_switch_db
+    station.accept_receivers = bool(current.receiver_token)
     station.on_event = current.on_event or None
     if station.store:
         station.store.sighting_every = current.sighting_every
@@ -204,6 +220,10 @@ class StationService:
                  retry_every: float = 120):
         self.station = station
         self.settings = settings or Settings()
+        station.site = self.settings.site_name or "Main"
+        station.site_switch_db = self.settings.site_switch_db
+        station.accept_receivers = bool(self.settings.receiver_token)
+        station.local_scan = self.settings.local_scan or feeder is not None
         self.log = log
         self.feeder = feeder  # async callable replacing the Bluetooth scanner (demo/tests)
         self.retry_every = retry_every
@@ -254,10 +274,23 @@ class StationService:
         self.running = True
         if self.feeder:
             await self.feeder(self.station, self.stop_event, self.on_tick)
+        elif not self.settings.local_scan:
+            await self._tick_only()
         else:
             from .scanner import run_scanner
             await run_scanner(self.station, self.stop_event, on_tick=self.on_tick,
                               adapter=self.settings.adapter or None)
+
+    async def _tick_only(self, every: float = 5.0) -> None:
+        """No Bluetooth on this PC: only receivers feed the station."""
+        self.log("This PC's Bluetooth is off in the settings; listening only to receivers.")
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=every)
+            except asyncio.TimeoutError:
+                pass
+            self.station.tick(time.time())
+            self.on_tick()
 
     def apply(self, new: Settings) -> list[str]:
         """Change settings while running; returns what needs a restart."""

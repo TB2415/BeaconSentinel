@@ -215,7 +215,7 @@ def test_station_logs_arrival_departure_and_hook(tmp_path):
     assert out.read_text().splitlines() == ["Keys arrived", "Keys left"]
     csv_path = tmp_path / "events.csv"
     assert store.export_events_csv(csv_path) == 2
-    assert csv_path.read_text().splitlines()[0] == "id,time,tag,event,rssi,detail"
+    assert csv_path.read_text().splitlines()[0] == "id,time,tag,event,rssi,detail,site"
 
 
 def test_bleak_callback_ignores_non_findhub(tmp_path):

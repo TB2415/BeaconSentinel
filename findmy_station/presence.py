@@ -21,9 +21,10 @@ class TagState:
 class Event:
     time: float
     tag: str
-    kind: str  # "arrived" | "left"
+    kind: str  # "arrived" | "left" | "moved" (between sites)
     rssi: float | None
     detail: str = ""
+    site: str = ""
 
 
 class PresenceTracker:
@@ -50,7 +51,7 @@ class PresenceTracker:
             st.battery = battery
         if rssi < self.min_rssi:
             return None
-        st.last_seen = now
+        st.last_seen = now if st.last_seen is None else max(st.last_seen, now)
         if st.present:
             return None
         st.hits = [t for t in st.hits if now - t <= self.arrive_within] + [now]
@@ -64,10 +65,14 @@ class PresenceTracker:
             return Event(st.arrived_at, name, "arrived", rssi, detail)
         return None
 
-    def tick(self, now: float) -> list[Event]:
+    def tick(self, now: float, hold=None) -> list[Event]:
+        """`hold(name)` returning True keeps a tag from leaving for now (its
+        receiver is offline, so silence doesn't mean it has gone)."""
         events = []
         for st in self.states.values():
             if st.present and st.last_seen is not None and now - st.last_seen > self.away_after:
+                if hold is not None and hold(st.name):
+                    continue
                 st.present = False
                 st.left_at = st.last_seen
                 stayed = st.last_seen - (st.arrived_at or st.last_seen)

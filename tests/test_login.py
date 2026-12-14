@@ -143,7 +143,8 @@ def test_settings_page_saves_and_applies(server):
             "arrive_within": "60", "rssi_at_1m": "-60", "timezone": "America/New_York",
             "keep_events_days": "365", "keep_sightings_days": "7", "sighting_every": "30",
             "log_others": "on", "api_token": "", "cors": "", "webhook": "", "webhook_secret": "",
-            "max_years": "3", "added": "", "adapter": "hci1", "on_event": "rm -rf /", "http": "0.0.0.0:1"}
+            "max_years": "3", "added": "", "adapter": "hci1", "on_event": "rm -rf /", "http": "0.0.0.0:1",
+            "local_scan": "on", "site_name": "", "receiver_token": "", "site_switch_db": "5"}
     code, h, _ = b.req("/settings", form)
     assert code == 303 and h["Location"] == "/settings?saved=1"
     assert settings.away == 300 and st.presence.away_after == 300 and st.presence.arrive_hits == 3

@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS events (
     tag TEXT NOT NULL,
     event TEXT NOT NULL,
     rssi REAL,
-    detail TEXT
+    detail TEXT,
+    site TEXT              -- where it happened (the station or a receiver)
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE TABLE IF NOT EXISTS sightings (
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS sightings (
     address TEXT,
     rssi REAL,
     utp INTEGER NOT NULL DEFAULT 0,
-    battery TEXT
+    battery TEXT,
+    site TEXT
 );
 CREATE INDEX IF NOT EXISTS sightings_ts ON sightings(ts);
 """
@@ -73,36 +75,43 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(self.path), check_same_thread=False)
         self.db.executescript(SCHEMA)
+        for table in ("events", "sightings"):  # logs made before sites existed
+            cols = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
+            if "site" not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN site TEXT")
+        self.db.commit()
         self.lock = threading.Lock()
         self.sighting_every = sighting_every
         self._last_sighting: dict[str, float] = {}
 
-    def add_event(self, ts: float, tag: str, event: str, rssi: float | None, detail: str = "") -> int:
+    def add_event(self, ts: float, tag: str, event: str, rssi: float | None, detail: str = "",
+                  site: str | None = None) -> int:
         with self.lock:
-            cur = self.db.execute("INSERT INTO events(ts, tag, event, rssi, detail) VALUES (?,?,?,?,?)",
-                                  (ts, tag, event, rssi, detail))
+            cur = self.db.execute("INSERT INTO events(ts, tag, event, rssi, detail, site) VALUES (?,?,?,?,?,?)",
+                                  (ts, tag, event, rssi, detail, site or None))
             self.db.commit()
             return cur.lastrowid
 
     def add_sighting(self, ts: float, tag: str | None, eid: bytes, address: str | None,
-                     rssi: float | None, utp: bool, battery: str | None = None) -> bool:
-        key = tag or eid.hex()
+                     rssi: float | None, utp: bool, battery: str | None = None, site: str | None = None) -> bool:
+        key = (tag or eid.hex(), site)
         last = self._last_sighting.get(key)
         if last is not None and 0 <= ts - last < self.sighting_every:
             return False
         self._last_sighting[key] = ts
         with self.lock:
             self.db.execute(
-                "INSERT INTO sightings(ts, tag, eid, address, rssi, utp, battery) VALUES (?,?,?,?,?,?,?)",
-                (ts, tag, eid.hex(), address, rssi, int(utp), battery))
+                "INSERT INTO sightings(ts, tag, eid, address, rssi, utp, battery, site) VALUES (?,?,?,?,?,?,?,?)",
+                (ts, tag, eid.hex(), address, rssi, int(utp), battery, site or None))
             self.db.commit()
         return True
 
     def events(self, since: float = 0, tag: str | None = None, limit: int | None = None,
-               until: float | None = None, after_id: int | None = None, event: str | None = None) -> list[dict]:
+               until: float | None = None, after_id: int | None = None, event: str | None = None,
+               site: str | None = None) -> list[dict]:
         """Newest first, or oldest first when `after_id` is given (for apps that
         poll for what is new since the last id they saw)."""
-        q = "SELECT id, ts, tag, event, rssi, detail FROM events WHERE ts >= ?"
+        q = "SELECT id, ts, tag, event, rssi, detail, site FROM events WHERE ts >= ?"
         args: list = [since]
         if until is not None:
             q += " AND ts < ?"
@@ -113,6 +122,9 @@ class Store:
         if event:
             q += " AND event = ?"
             args.append(event.lower())
+        if site:
+            q += " AND lower(site) = lower(?)"
+            args.append(site)
         if after_id is not None:
             q += " AND id > ? ORDER BY id ASC"
             args.append(int(after_id))
@@ -122,7 +134,8 @@ class Store:
             q += f" LIMIT {int(limit)}"
         with self.lock:
             rows = self.db.execute(q, args).fetchall()
-        return [dict(id=r[0], ts=r[1], time=iso(r[1]), tag=r[2], event=r[3], rssi=r[4], detail=r[5]) for r in rows]
+        return [dict(id=r[0], ts=r[1], time=iso(r[1]), tag=r[2], event=r[3], rssi=r[4], detail=r[5], site=r[6])
+                for r in rows]
 
     def tags_in_log(self) -> list[str]:
         with self.lock:
@@ -130,7 +143,7 @@ class Store:
 
     def sightings(self, tag: str | None = None, since: float = 0, until: float | None = None,
                   limit: int | None = 500, include_others: bool = False) -> list[dict]:
-        q = "SELECT id, ts, tag, eid, address, rssi, utp, battery FROM sightings WHERE ts >= ?"
+        q = "SELECT id, ts, tag, eid, address, rssi, utp, battery, site FROM sightings WHERE ts >= ?"
         args: list = [since]
         if until is not None:
             q += " AND ts < ?"
@@ -146,7 +159,7 @@ class Store:
         with self.lock:
             rows = self.db.execute(q, args).fetchall()
         return [dict(id=r[0], ts=r[1], time=iso(r[1]), tag=r[2], rssi=r[5],
-                     separated_from_owner=bool(r[6]), battery=r[7]) for r in rows]
+                     separated_from_owner=bool(r[6]), battery=r[7], site=r[8]) for r in rows]
 
     def tag_stats(self, tag: str, now: float) -> dict:
         """Visits and time present over the last day and week, from the log."""
@@ -227,9 +240,9 @@ class Store:
     @staticmethod
     def _write_csv(f, rows) -> int:
         w = csv.writer(f)
-        w.writerow(["id", "time", "tag", "event", "rssi", "detail"])
+        w.writerow(["id", "time", "tag", "event", "rssi", "detail", "site"])
         for r in rows:
-            w.writerow([r["id"], r["time"], r["tag"], r["event"], r["rssi"], r["detail"]])
+            w.writerow([r["id"], r["time"], r["tag"], r["event"], r["rssi"], r["detail"], r["site"] or ""])
         return len(rows)
 
     def close(self) -> None:
