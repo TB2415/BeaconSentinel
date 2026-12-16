@@ -33,7 +33,7 @@ def _search_chunk(args):
 
 
 def candidate_ranges(now: float, max_years: float, since: float | None,
-                     stage: str = "all") -> list[tuple[int, int]]:
+                     stage: str = "all", near: int | None = None) -> list[tuple[int, int]]:
     """Most likely ranges first.
 
     * the tag's counter started near when it was added to the account
@@ -43,7 +43,18 @@ def candidate_ranges(now: float, max_years: float, since: float | None,
 
     `stage` "quick" gives only the first two (seconds per tag), "long" only the
     last (about a minute per tag on 4 cores), "all" gives all three.
+
+    `stage` "near" is for a tag that had a clock but stopped matching: +-30
+    days around the counter it should have now (`near`), and the first 60
+    days of running time, in case its counter started again (a few seconds).
     """
+    if stage == "near":
+        pad = 30 * 86400
+        out = []
+        if near is not None:
+            out.append((max(0, near - pad), near + pad))
+        out.append((0, 60 * 86400))
+        return out
     ranges = []
     pad = 14 * 86400
     if since is not None:
@@ -66,6 +77,7 @@ def calibrate_tag(
     now: float | None = None,
     log=print,
     stage: str = "all",
+    near: int | None = None,
 ) -> int | None:
     """Return the clock offset for this key, or None if no observed identifier
     belongs to it."""
@@ -81,7 +93,7 @@ def calibrate_tag(
         eids = by_len.get(curve.size, [])
         if not eids:
             continue
-        for lo, hi in candidate_ranges(now, max_years, since, stage):
+        for lo, hi in candidate_ranges(now, max_years, since, stage, near):
             jobs = [(eik, eids, s, min(s + chunk, hi), curve.name) for s in range(lo, hi, chunk)]
             log(f"  searching {curve.name} counters {lo:,}..{hi:,} ({(hi - lo) // ROTATION_SECONDS:,} windows, {workers} workers)")
             # spawn, not fork: `run` calibrates from a thread beside the scanner

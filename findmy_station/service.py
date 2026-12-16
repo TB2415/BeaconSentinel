@@ -215,6 +215,33 @@ def calibrate_pending(station: Station, max_years: float = 3.0, since: float | N
     return found
 
 
+def refind_quiet(station: Station, tags: list, log=print, on_start=None, now: float | None = None) -> int:
+    """Look again for the clock of tags that had one but stopped matching
+    while other Find Hub identifiers were heard.  Returns how many were found."""
+    now = time.time() if now is None else now
+    found = 0
+    obs = dict(station.observations)
+    for tag in tags:
+        if tag.clock_offset is None:
+            continue
+        if on_start:
+            on_start(tag.name)
+        log(f"{tag.name} hasn't matched for a while; checking whether its clock moved "
+            f"({len(obs)} identifiers heard)...")
+        near = int(now) + tag.clock_offset
+        off = calibrate_tag(tag.key, obs, tag.curve, since=None, log=log, stage="near", near=near, now=now)
+        if off is None:
+            log(f"  {tag.name}: no clock change found (it's probably just out of range).")
+            continue
+        with station.lock:
+            old = tag.clock_offset
+            tag.clock_offset = off
+            station.tag_store.save()
+        found += 1
+        log(f"  {tag.name}: found again. Its clock moved by {off - old:+,} s.")
+    return found
+
+
 class StationService:
     def __init__(self, station: Station, settings: Settings | None = None, log=print, feeder=None,
                  retry_every: float = 120):
@@ -236,6 +263,9 @@ class StationService:
         self._cal_busy = False
         self._cal_last = 0.0
         self._cal_tried: set[bytes] = set()
+        self.refind_after = 600.0    # a tag with a clock, unmatched this long...
+        self.refind_every = 1800.0   # ...has its clock checked again at most this often
+        self._refind_last: dict[str, float] = {}
         self._pruned_at = 0.0
         self.prune_every = 3600.0
 
@@ -328,20 +358,52 @@ class StationService:
         self._cal_tried.clear()
         self._cal_last = 0.0
 
+    def quiet_tags(self, now: float | None = None) -> list:
+        """Tags with a clock that no advert has matched for `refind_after`
+        seconds while unmatched Find Hub identifiers were heard.  Their clock
+        may have moved (or restarted, e.g. after a battery change); a tag that
+        is simply away is checked at most every `refind_every` seconds."""
+        now = time.time() if now is None else now
+        st = self.station
+        out = []
+        for t in st.tag_store.tags:
+            if t.clock_offset is None:
+                continue
+            quiet_since = st.last_match.get(t.name, st.started)
+            if now - quiet_since < self.refind_after:
+                continue
+            if now - self._refind_last.get(t.name, 0.0) < self.refind_every:
+                continue
+            if any(o.last_seen > quiet_since for o in st.observations.values()):
+                out.append(t)
+        return out
+
     def maybe_calibrate(self) -> None:
-        if self._cal_busy or not any(t.clock_offset is None for t in self.station.tag_store.tags):
+        if self._cal_busy:
             return
+        now = time.time()
+        quiet = self.quiet_tags(now)
+        pending = any(t.clock_offset is None for t in self.station.tag_store.tags)
         heard = set(self.station.observations)
-        if not (heard - self._cal_tried) or time.time() - self._cal_last < self.retry_every:
+        if pending and (heard - self._cal_tried) and now - self._cal_last >= self.retry_every:
+            self._cal_last = now
+            self._cal_tried |= heard
+        else:
+            pending = False
+        if not pending and not quiet:
             return
         self._cal_busy = True
-        self._cal_last = time.time()
-        self._cal_tried |= heard
+        for t in quiet:
+            self._refind_last[t.name] = now
 
         def work():
             try:
-                calibrate_pending(self.station, self.settings.max_years, self.settings.added_ts(),
-                                  log=self.log, on_start=lambda n: setattr(self, "calibrating", n))
+                if quiet:
+                    refind_quiet(self.station, quiet, log=self.log,
+                                 on_start=lambda n: setattr(self, "calibrating", n))
+                if pending:
+                    calibrate_pending(self.station, self.settings.max_years, self.settings.added_ts(),
+                                      log=self.log, on_start=lambda n: setattr(self, "calibrating", n))
             except Exception as e:
                 self.log(f"Calibration failed: {type(e).__name__}: {e}")
             finally:

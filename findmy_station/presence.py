@@ -15,6 +15,7 @@ class TagState:
     last_rssi: float | None = None
     battery: str | None = None
     left_at: float | None = None  # when it last left, for "away for ..." on return
+    hold_until: float | None = None  # restored after a restart: don't mark it left before this
 
 
 @dataclass
@@ -52,6 +53,7 @@ class PresenceTracker:
         if rssi < self.min_rssi:
             return None
         st.last_seen = now if st.last_seen is None else max(st.last_seen, now)
+        st.hold_until = None
         if st.present:
             return None
         st.hits = [t for t in st.hits if now - t <= self.arrive_within] + [now]
@@ -73,7 +75,10 @@ class PresenceTracker:
             if st.present and st.last_seen is not None and now - st.last_seen > self.away_after:
                 if hold is not None and hold(st.name):
                     continue
+                if st.hold_until is not None and now < st.hold_until:
+                    continue  # just restarted: give it time to be heard again
                 st.present = False
+                st.hold_until = None
                 st.left_at = st.last_seen
                 stayed = st.last_seen - (st.arrived_at or st.last_seen)
                 events.append(Event(st.last_seen, st.name, "left", st.last_rssi,

@@ -101,17 +101,40 @@ class Station:
         self.observations: dict[bytes, Observation] = {}  # unmatched EIDs, for calibration
         self.lock = threading.Lock()
         self.adverts = 0
+        self.started = time.time()
+        self.last_match: dict[str, float] = {}   # tag -> when a live advert last matched it
         self._resume_from_log()
 
-    def _resume_from_log(self) -> None:
-        """After a restart, remember when each tag last left, so its next
-        arrival can say how long it was away."""
+    def _resume_from_log(self, now: float | None = None) -> None:
+        """After a restart, pick up where the log left off: a tag whose last
+        event was an arrival (or a move between sites) is still here, so it
+        doesn't log a new "arrived" when it is heard again.  It gets
+        `away_after` seconds to be heard; if it isn't, it leaves at the time
+        it was last heard.  A tag whose last event was "left" remembers when,
+        so its next arrival can say how long it was away."""
         if not self.store:
             return
+        now = time.time() if now is None else now
         for t in self.tag_store.tags:
             last = self.store.events(tag=t.name, limit=1)
-            if last and last[0]["event"] == "left":
-                self.presence.state(t.name).left_at = last[0]["ts"]
+            if not last:
+                continue
+            ev = last[0]
+            st = self.presence.state(t.name)
+            if ev["event"] == "left":
+                st.left_at = ev["ts"]
+                continue
+            if ev["event"] not in ("arrived", "moved"):
+                continue
+            arrived = ev if ev["event"] == "arrived" else next(
+                iter(self.store.events(tag=t.name, event="arrived", limit=1)), None)
+            seen = self.store.sightings(tag=t.name, limit=1)
+            st.present = True
+            st.arrived_at = arrived["ts"] if arrived else ev["ts"]
+            st.last_seen = max([ev["ts"]] + [x["ts"] for x in seen])
+            st.hold_until = max(now, st.last_seen) + self.presence.away_after
+            if ev.get("site"):
+                self.tag_site[t.name] = ev["site"]
 
     # ---- input ------------------------------------------------------------
     def handle_service_data(self, address: str | None, rssi: float, service_data: dict,
@@ -135,6 +158,8 @@ class Station:
             if m.offset_changed:
                 self.tag_store.save()
             name = m.tag.name
+            if not late:
+                self.last_match[name] = max(self.last_match.get(name, now), now)
             if self.store:
                 self.store.add_sighting(now, name, frame.eid, address, rssi,
                                         m.unwanted_tracking_mode, m.battery, site)

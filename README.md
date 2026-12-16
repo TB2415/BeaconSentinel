@@ -82,7 +82,14 @@ time and is not published anywhere. The station works it out once per tag by
 the last few years until one produces an identifier it heard. That takes under
 a minute on a 4-core PC (a few minutes on a Raspberry Pi). After that it keeps
 the clock in step by itself, tolerating about ±50 minutes of drift. If a tag
-stops matching after a battery swap or reset, recalibrate it.
+with a clock hasn't matched for 10 minutes while other Find Hub trackers are
+heard, the station checks (at most every 30 minutes per tag) whether its clock
+jumped by up to 30 days or started again from zero, and fixes it; the log says
+"found again". After a bigger change, such as some resets, recalibrate it.
+
+After a restart, tags that were here stay here: the station picks up from the
+log instead of logging every tag as arriving again. A tag that isn't heard
+within the "away after" time leaves at the time it was last heard.
 
 ## Install
 
