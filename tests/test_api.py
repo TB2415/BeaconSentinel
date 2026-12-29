@@ -72,7 +72,7 @@ def test_pages_and_api(setup):
     try:
         _, ctype, body = get(port, "/?tag=Car+12")
         assert "text/html" in ctype and 'href="/tag/Car%2012"' in body
-        assert body.count("<td>arrived</td>") == 1  # filtered to Car 12
+        assert body.count("</svg>arrived</span>") == 1  # filtered to Car 12
         _, _, body = get(port, "/tag/Car%2012")
         assert "Car 12" in body and "not found yet" in body
         _, _, body = get(port, "/tag/keys")

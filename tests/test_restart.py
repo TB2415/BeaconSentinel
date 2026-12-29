@@ -77,6 +77,30 @@ def test_restart_after_left_still_says_away_for(tmp_path):
     assert st.presence.sighting("Keys", -50, 6090).detail == "away for 1m 30s"
 
 
+def test_restart_remembers_when_away_tags_were_last_seen(tmp_path):
+    now = time.time()
+    store = Store(tmp_path / "s.db")
+    st = Station(_tags(tmp_path), store, PresenceTracker(away_after=180), log=lambda m: None)
+    _run(st, now - 7200, now - 6600)
+    st.tick(now - 3600)   # both have left
+    before = {t["name"]: t["last_seen_ts"] for t in st.snapshot(now)["tags"]}
+    for _ in range(2):    # and still after a second restart
+        st = Station(TagStore(tmp_path / "tags.json"), store, PresenceTracker(away_after=180), log=lambda m: None)
+        st.tick(now)
+        for t in st.snapshot(now)["tags"]:
+            assert not t["present"] and t["last_seen_ts"] == before[t["name"]] and t["last_site"] == "Main"
+    assert len(store.events()) == 4   # nothing new logged
+
+
+def test_restart_last_seen_after_old_readings_are_deleted(tmp_path):
+    store = Store(tmp_path / "s.db")
+    store.add_event(5000, "Keys", "arrived", -60, "")
+    store.add_event(6000, "Keys", "left", -80, "")
+    snap = {t["name"]: t for t in Station(_tags(tmp_path), store, log=lambda m: None).snapshot()["tags"]}
+    assert snap["Keys"]["last_seen_ts"] == 6000
+    assert snap["Bag"]["last_seen_ts"] is None   # never heard: still "never"
+
+
 def test_restart_keeps_site_after_move(tmp_path):
     now = time.time()
     store = Store(tmp_path / "s.db")

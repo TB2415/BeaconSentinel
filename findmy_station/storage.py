@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 SCHEMA = """
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS sightings (
     site TEXT
 );
 CREATE INDEX IF NOT EXISTS sightings_ts ON sightings(ts);
+CREATE INDEX IF NOT EXISTS sightings_others ON sightings(ts) WHERE tag IS NULL;
 """
 
 
@@ -67,6 +68,34 @@ def display_time(ts: float | None, with_date: bool = True) -> str:
     d = _dt(ts)
     clock = f"{d.hour % 12 or 12}:{d:%M:%S} {'AM' if d.hour < 12 else 'PM'} {d.tzname()}"
     return f"{d:%b} {d.day}, {d.year} {clock}" if with_date else clock
+
+
+def short_time(ts: float | None, now: float) -> str:
+    """For people, leaving out what's obvious: 4:49 PM today, Dec 10, 4:49 PM
+    this year, Dec 10, 2025, 4:49 PM before that."""
+    if ts is None:
+        return ""
+    d, today = _dt(ts), _dt(now)
+    clock = f"{d.hour % 12 or 12}:{d:%M} {'AM' if d.hour < 12 else 'PM'}"
+    if d.date() == today.date():
+        return clock
+    return f"{d:%b} {d.day}, " + (f"{d.year}, " if d.year != today.year else "") + clock
+
+
+def day_of(ts: float) -> date:
+    return _dt(ts).date()
+
+
+def day_bounds(day: date) -> tuple[float, float]:
+    """When a day starts and ends in the zone times are shown in.  Not always
+    24 hours apart: clocks change."""
+    def start(d: date) -> float:
+        at = datetime(d.year, d.month, d.day, tzinfo=_TZ)
+        return (at if _TZ else at.astimezone()).timestamp()
+    try:
+        return start(day), start(day + timedelta(days=1))
+    except (OverflowError, OSError, ValueError):
+        raise ValueError(f"can't show the day {day}") from None
 
 
 class Store:
@@ -160,6 +189,43 @@ class Store:
             rows = self.db.execute(q, args).fetchall()
         return [dict(id=r[0], ts=r[1], time=iso(r[1]), tag=r[2], rssi=r[5],
                      separated_from_owner=bool(r[6]), battery=r[7], site=r[8]) for r in rows]
+
+    def last_battery(self, tag: str) -> str | None:
+        """The last battery level a tag reported, from its latest readings."""
+        with self.lock:
+            rows = self.db.execute("SELECT battery FROM sightings WHERE lower(tag) = lower(?)"
+                                   " ORDER BY ts DESC LIMIT 100", (tag,)).fetchall()
+        return next((r[0] for r in rows if r[0]), None)
+
+    def others(self, since: float, until: float, limit: int = 100, offset: int = 0,
+               separated: bool = False, site: str | None = None) -> tuple[int, list[dict]]:
+        """Trackers that aren't yours, as logged from `since` to `until`:
+        (how many identifiers, one page of them, last heard first).
+
+        One row per identifier.  Trackers change theirs (every 17 minutes or
+        so), so one tracker is many rows; nothing here ties them together."""
+        q = ("SELECT eid, MIN(ts), MAX(ts), COUNT(*), MAX(rssi), MAX(utp), GROUP_CONCAT(DISTINCT site),"
+             " COUNT(*) OVER () FROM sightings WHERE tag IS NULL AND ts >= ? AND ts < ?")
+        args: list = [since, until]
+        if site:
+            q += " AND lower(site) = lower(?)"
+            args.append(site)
+        q += " GROUP BY eid"
+        if separated:
+            q += " HAVING MAX(utp) = 1"
+        q += " ORDER BY MAX(ts) DESC, eid LIMIT ? OFFSET ?"
+        with self.lock:
+            rows = self.db.execute(q, args + [int(limit), int(offset)]).fetchall()
+        return (rows[0][7] if rows else 0), [
+            dict(eid=r[0], first_ts=r[1], last_ts=r[2], readings=r[3], rssi=r[4], separated_from_owner=bool(r[5]),
+                 site=r[6]) for r in rows]
+
+    def others_around(self, since: float, until: float) -> tuple[float | None, float | None]:
+        """When a tracker that isn't yours was last logged before `since`, and
+        first logged from `until` on."""
+        with self.lock:
+            return (self.db.execute("SELECT MAX(ts) FROM sightings WHERE tag IS NULL AND ts < ?", (since,)).fetchone()[0],
+                    self.db.execute("SELECT MIN(ts) FROM sightings WHERE tag IS NULL AND ts >= ?", (until,)).fetchone()[0])
 
     def tag_stats(self, tag: str, now: float) -> dict:
         """Visits and time present over the last day and week, from the log."""

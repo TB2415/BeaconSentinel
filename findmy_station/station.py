@@ -110,25 +110,32 @@ class Station:
         event was an arrival (or a move between sites) is still here, so it
         doesn't log a new "arrived" when it is heard again.  It gets
         `away_after` seconds to be heard; if it isn't, it leaves at the time
-        it was last heard.  A tag whose last event was "left" remembers when,
-        so its next arrival can say how long it was away."""
+        it was last heard.  A tag whose last event was "left" remembers when
+        it was last heard and where, and its next arrival can say how long it
+        was away.  Each tag also keeps the battery level it last reported."""
         if not self.store:
             return
         now = time.time() if now is None else now
         for t in self.tag_store.tags:
             last = self.store.events(tag=t.name, limit=1)
-            if not last:
+            seen = self.store.sightings(tag=t.name, limit=1)
+            st = self.presence.state(t.name)
+            if seen:
+                st.battery = seen[0]["battery"] or self.store.last_battery(t.name)
+            if not last or last[0]["event"] == "left":  # away
+                times = [x["ts"] for x in seen if x["rssi"] is None or x["rssi"] >= self.presence.min_rssi]
+                if last:
+                    st.left_at = last[0]["ts"]
+                    times.append(st.left_at)
+                    if last[0].get("site"):
+                        self.tag_site[t.name] = last[0]["site"]
+                st.last_seen = max(times, default=None)
                 continue
             ev = last[0]
-            st = self.presence.state(t.name)
-            if ev["event"] == "left":
-                st.left_at = ev["ts"]
-                continue
             if ev["event"] not in ("arrived", "moved"):
                 continue
             arrived = ev if ev["event"] == "arrived" else next(
                 iter(self.store.events(tag=t.name, event="arrived", limit=1)), None)
-            seen = self.store.sightings(tag=t.name, limit=1)
             st.present = True
             st.arrived_at = arrived["ts"] if arrived else ev["ts"]
             st.last_seen = max([ev["ts"]] + [x["ts"] for x in seen])

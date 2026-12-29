@@ -172,7 +172,7 @@ line short (`--http` is usually enough) and change the rest on the page.
 | `--cors ORIGIN` | – | let a browser app at that address call `/api/` |
 | `--webhook URL` | – | POST each arrival/departure to `URL` as JSON |
 | `--webhook-secret` | – | sign webhook bodies (or set `FINDMY_WEBHOOK_SECRET`) |
-| `--log-others` | off | also log anonymous sightings of trackers that aren't yours |
+| `--log-others` | off | also log anonymous sightings of trackers that aren't yours; see them on the web page `/others` |
 | `--sighting-every` | 30 | store at most one signal reading per tag per this many seconds |
 | `--max-years`, `--added` | 3, – | how far back calibration searches; the date you added the tags speeds it up |
 | `--site-name` | Main | this PC's site name, when receivers send to it |
@@ -191,11 +191,16 @@ hourly). The desktop window has the same two settings.
 
 With `--http` (or the web page address setting), the station serves:
 
-- `/` the dashboard. Pick a tag above the log to see only its arrivals and
-  departures, or only arrivals or departures. 
+- `/` the dashboard: a card for each tag, then the sites (when receivers are in
+  use) and the arrivals and departures. A card says whether the tag is **Here**
+  or **Away**, for how long, how strong its signal is and at which site, and
+  shows a battery icon only when the tag reports a low or critical battery.
+  Pick a tag above the log to see only its arrivals and departures, or only
+  arrivals or departures. The picture on a card comes from the tag's name (keys,
+  bag, wallet, card, car, laptop).
 ![Web Dashboard](docs/web-dashboard.png)
 
-### **Click a tag's name for its page.**
+### **Click a tag's card for its page.**
 
 ![Tags Dashboard](docs/web-tag.png)
 
@@ -203,6 +208,12 @@ With `--http` (or the web page address setting), the station serves:
 - `/tag/<name>` one tag: status, how long it has been here or away, signal and
   distance, battery, visits and hours here and away in the last day and week,
   its full log and recent readings.
+- `/others` **Other trackers**: Find Hub trackers that aren't yours. It lists
+  the ones in range now, and, with **Also log trackers that aren't yours** on,
+  the log of them one day at a time. See "Other trackers" below.
+
+![Other trackers](docs/web-others.png)
+
 - `/settings` every setting, the web login, and each tag's notes, with buttons
   to find a tag's clock again or remove it.
 
@@ -397,7 +408,7 @@ without a restart. A main station with no Bluetooth of its own (a server in a
 cupboard) can run with `--no-local-scan`, or untick **Listen with this PC's
 Bluetooth**.
 
-The dashboard then shows a **Site** column, a **Sites** table (each receiver:
+The dashboard then shows each tag's **site** on its card and in the log, a **Sites** table (each receiver:
 online or offline, when it was last heard from, tags there, readings received,
 readings still waiting to be sent) and a filter for moves. Each tag's page
 shows which sites hear it and how strongly.
@@ -571,7 +582,15 @@ internet as plain HTTP.
 `scan` also lists Find Hub trackers that are not yours, by a short anonymous
 identifier, and marks any that broadcast "separated from owner" (frame `0x41`),
 which is what Android's unknown-tracker alerts look for. `run` keeps nothing
-about other people's trackers unless you add `--log-others`.
+about other people's trackers unless you add `--log-others` (or tick **Also log
+trackers that aren't yours** in the settings).
+
+The log is on the web page `/others`: each identifier heard that day, from when
+to when, its strongest signal, and whether it was separated from its owner.
+Trackers change their identifier about every 17 minutes, so **one tracker shows
+up as many rows**. The station doesn't try to work out which rows belong
+together. A tag of yours whose clock hasn't been found yet is listed there too.
+Entries are deleted with the other signal readings (`--keep-sightings-days`).
 
 ## Tests
 
@@ -585,7 +604,7 @@ The tests cover the curve maths (checked against the `ecdsa` and
 parsing, flag decoding, matching with clock drift, calibration, the
 arrive/leave logic, the SQLite log, the event hook, the web pages, login and
 settings page, receivers and sites (strongest site, moves, offline catch-up,
-the network link), both windows, and the ESP32 receiver's program (run on the
+the network link), the dashboard's cards and the page of other trackers, both windows, and the ESP32 receiver's program (run on the
 PC against a real station; needs `g++`, otherwise skipped). They
 cannot exercise a real Bluetooth radio, and Google publishes no official
 identifier test values, so the first real check is your own tags: if
@@ -606,7 +625,8 @@ findmy_station/
   scanner.py     Bluetooth input (bleak)
   receiver.py    a receiver at another site: listens, queues and sends to the main station
   storage.py     SQLite log, filters, stats, retention and CSV export
-  web.py         dashboard, tag pages, settings page, login and JSON API
+  web.py         dashboard, tag pages, other trackers, settings page, login and JSON API
+  look.py        the pages' colours, icons and cards
   auth.py        password hashing, sign-in sessions and lockout
   webhook.py     pushes events to another system
   gui.py         desktop window (Tkinter)

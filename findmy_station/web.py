@@ -3,6 +3,8 @@
 Pages (behind a login once one is set with `set-password` or in the window):
   GET  /                  dashboard: tags, and the log filtered by ?tag= ?event= ?limit=
   GET  /tag/<name>        one tag: status, stats, its log and recent signal readings
+  GET  /others            trackers that aren't yours: in range now, and the log of
+                          them by ?day= ?show=separated ?site= ?page=
   GET  /settings          change the station's settings
   GET  /login, POST /login, POST /logout
 
@@ -40,76 +42,103 @@ import io
 import json
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
-from . import __version__
+from . import __version__, look
 from .auth import COOKIE, SESSION_MAX, Sessions, Throttle, hash_password, verify_password
 from .presence import _fmt_duration
-from .storage import display_time as dt, iso
+from .proximity import proximity_label
+from .storage import day_bounds, day_of, display_time as dt, iso, short_time
 
-STYLE = """body{font-family:system-ui,sans-serif;margin:1.5rem;max-width:60rem}
-table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}
-td,th{padding:.35rem .6rem;border-bottom:1px solid #8884;text-align:left}
-.here{color:#1a7f37;font-weight:600}.away{color:#888}
-a{color:inherit}form{margin:.5rem 0 1rem}select,button,input{font:inherit;padding:.15rem .4rem}
-nav{display:flex;gap:1rem;align-items:center;margin-bottom:1rem}nav form{margin:0 0 0 auto}
-nav button{background:none;border:0;text-decoration:underline;cursor:pointer;color:inherit;padding:0}
-fieldset{border:1px solid #8884;margin:0 0 1.2rem;padding:.6rem 1rem}legend{font-weight:600}
-label{display:block;margin:.5rem 0 .15rem}input[type=text],input[type=password]{width:22rem;max-width:100%}
-.err{color:#c62828}.ok{color:#1a7f37}.note{background:#8881;padding:.5rem .8rem;border-radius:4px}
-.muted{color:#888}dl{display:grid;grid-template-columns:max-content auto;gap:.3rem 1.2rem}
-dt{color:#888}dd{margin:0}"""
+REFRESH_S = 15
+OTHERS_PER_PAGE = 100
 
 
 def _page(title: str, body: str, refresh: bool = True, nav: str = "") -> str:
-    meta = '<meta http-equiv="refresh" content="15">' if refresh else ""
-    return (f'<!doctype html><html><head><meta charset="utf-8">'
+    meta = f'<meta http-equiv="refresh" content="{REFRESH_S}">' if refresh else ""
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">{meta}'
-            f"<title>{html.escape(title)}</title><style>{STYLE}</style></head><body>{nav}{body}</body></html>")
+            f"<title>{html.escape(title)}</title><link rel=\"icon\" href=\"{look.FAVICON}\">"
+            f"<style>{look.STYLE}</style></head><body>"
+            f"<header class='bar'><div><a class='brand' href='/'>{look.icon('beacon', 24)}BeaconSentinel</a>{nav}</div></header>"
+            f"<main>{body}</main></body></html>")
+
+
+def _tag_url(name: str) -> str:
+    return f"/tag/{quote(name, safe='')}"
 
 
 def _tag_link(name: str) -> str:
-    return f'<a href="/tag/{quote(name, safe="")}">{html.escape(name)}</a>'
+    return f'<a href="{_tag_url(name)}">{html.escape(name)}</a>'
 
 
-def _status(t: dict) -> tuple[str, str]:
+def _state(t: dict) -> str:
+    """here, away, or wait: no clock yet, so the station can't recognise it."""
     if not t["calibrated"]:
-        return '<span class="away">waiting for first sighting</span>', ""
-    if t["present"]:
-        return '<span class="here">here</span>', dt(t.get("since_ts"))
-    return '<span class="away">away</span>', dt(t.get("last_seen_ts")) or "never"
+        return "wait"
+    return "here" if t["present"] else "away"
 
 
-def _site_cell(t: dict) -> str:
-    if t.get("site"):
-        return html.escape(t["site"])
-    if t.get("last_site") and t["calibrated"]:
-        return f"<span class='muted'>last at {html.escape(t['last_site'])}</span>"
-    return ""
+def _status_pill(t: dict) -> str:
+    kind = _state(t)
+    return look.pill(kind, kind, {"here": "Here", "away": "Away", "wait": "Waiting for first sighting"}[kind])
 
 
-def _tag_row(t: dict, sites: bool = False) -> str:
+def _card(t: dict, now: float, sites: bool = False) -> str:
+    """One tag on the dashboard.  The whole card is a link to its page."""
     e = html.escape
-    status, when = _status(t)
-    sig = f'{t["rssi"]} dBm, {t["proximity"]}' if t["present"] and t["rssi"] is not None else ""
-    site = f"<td>{_site_cell(t)}</td>" if sites else ""
-    return (f"<tr><td>{_tag_link(t['name'])}</td><td>{status}</td>{site}<td>{e(when)}</td>"
-            f"<td>{e(sig)}</td><td>{e(t['battery'] or '')}</td></tr>")
+    kind = _state(t)
+    facts = []
+    seen = t.get("last_seen_ts")
+    if kind == "here":
+        since = t.get("since_ts")
+        if since:
+            facts.append(look.icon("clock") + f"Here for <b>{look.span(now - since)}</b>, "
+                                              f"since {e(short_time(since, now))}")
+        if t["rssi"] is not None:
+            facts.append(look.bars(look.BARS.get(t["proximity"], 1))
+                         + f"{e(t['proximity'].capitalize())} ({t['rssi']} dBm)")
+    elif seen:
+        ago = f"Away for <b>{look.span(now - seen)}</b>, last" if kind == "away" else "Last"
+        facts.append(look.icon("clock") + f"{ago} seen {e(short_time(seen, now))}")
+    elif kind == "away":
+        facts.append(look.icon("clock") + "Never seen yet")
+    if sites and kind != "wait":
+        if t.get("site"):
+            facts.append(look.icon("site") + f"At {e(t['site'])}")
+        elif t.get("last_site") and seen:
+            facts.append(look.icon("site") + f"Last at {e(t['last_site'])}")
+    return (f"<li><a class='card {kind}' href=\"{_tag_url(t['name'])}\">"
+            f"<span class='top'><span class='glyph'>{look.tag_icon(t['name'])}</span>"
+            f"<span><span class='name'>{e(t['name'])}</span>{_status_pill(t)}{look.battery_pill(t['battery'])}</span></span>"
+            + (f"<span class='facts'>{''.join(f'<span>{f}</span>' for f in facts)}</span>" if facts else "")
+            + "</a></li>")
 
 
-def _event_rows(ev: list[dict], show_tag: bool = True, show_site: bool = False) -> str:
+def _summary(tags: list[dict]) -> str:
+    here = sum(1 for t in tags if _state(t) == "here")
+    low = sum(1 for t in tags if look.battery_pill(t["battery"]))
+    return (f"{here} of {len(tags)} here"
+            + (f", {low} with a low battery" if low else "") + ". Select a tag for its details.")
+
+
+def _event_table(ev: list[dict], show_tag: bool = True, show_site: bool = False) -> str:
     e = html.escape
     out = []
     for x in ev:
-        tag = f"<td>{_tag_link(x['tag'])}</td>" if show_tag else ""
-        site = f"<td>{e(x.get('site') or '')}</td>" if show_site else ""
-        out.append(f"<tr><td>{e(dt(x['ts']))}</td>{tag}<td>{e(x['event'])}</td>{site}<td>{e(x['detail'] or '')}</td></tr>")
-    cols = 3 + show_tag + show_site
-    return "".join(out) or f'<tr><td colspan="{cols}" class="muted">Nothing logged yet.</td></tr>'
+        tag = f"<td class='a'>{_tag_link(x['tag'])}</td>" if show_tag else ""
+        site = f"<td class='c'>{e(x.get('site') or '')}</td>" if show_site else ""
+        out.append(f"<tr><td class='{'c' if show_tag else 'a'} t'>{e(dt(x['ts']))}</td>{tag}"
+                   f"<td class='b'>{look.event_pill(x['event'])}</td>{site}<td class='c'>{e(x['detail'] or '')}</td></tr>")
+    if not out:
+        return "<div class='panel'><p class='muted'>Nothing logged yet.</p></div>"
+    return ("<div class='panel'><table class='stack'><tr class='h'><th>Time</th>" + ("<th>Tag</th>" if show_tag else "")
+            + "<th>Event</th>" + ("<th>Site</th>" if show_site else "") + "<th>Detail</th></tr>"
+            + "".join(out) + "</table></div>")
 
 
 def _sites_table(sites: list[dict]) -> str:
@@ -117,19 +146,28 @@ def _sites_table(sites: list[dict]) -> str:
     rows = []
     for x in sites:
         if x["kind"] == "this station":
-            state, last = "<span class='here'>this station</span>", ""
+            state, last = look.pill("here", "here", "This station"), ""
         elif x["online"]:
-            state, last = "<span class='here'>online</span>", dt(x["last_contact_ts"])
+            state, last = look.pill("here", "here", "Online"), dt(x["last_contact_ts"])
         else:
-            state, last = "<span class='err'>offline</span>", dt(x["last_contact_ts"])
+            state, last = look.pill("bad", "offline", "Offline"), dt(x["last_contact_ts"])
         waiting = f"{x['queued']:,}" if x.get("queued") else ""
         got = "" if x.get("readings") is None else f"{x['readings']:,}"
-        rows.append(f"<tr><td>{e(x['site'])}</td><td>{state}</td><td>{e(last)}</td><td>{x['tags_here']}</td>"
-                    f"<td>{got}</td><td>{waiting}</td></tr>")
+        rows.append(f"<tr><td class='a'>{e(x['site'])}</td><td class='b'>{state}</td>"
+                    f"<td class='c t' data-l='Last heard from'>{e(last)}</td>"
+                    f"<td class='c' data-l='Tags here'>{x['tags_here']}</td>"
+                    f"<td class='c' data-l='Readings received'>{got}</td>"
+                    f"<td class='c' data-l='Waiting to send'>{waiting}</td></tr>")
     if not rows:
-        rows.append("<tr><td colspan='6' class='muted'>No receivers have connected yet.</td></tr>")
-    return ("<h2>Sites</h2><table><tr><th>Site</th><th>Status</th><th>Last heard from</th><th>Tags here</th>"
-            "<th>Readings received</th><th>Waiting to send</th></tr>" + "".join(rows) + "</table>")
+        return "<h2>Sites</h2><div class='panel'><p class='muted'>No receivers have connected yet.</p></div>"
+    return ("<h2>Sites</h2><div class='panel'><table class='stack'><tr class='h'><th>Site</th><th>Status</th>"
+            "<th>Last heard from</th><th>Tags here</th><th>Readings received</th><th>Waiting to send</th></tr>"
+            + "".join(rows) + "</table></div>")
+
+
+def _identifier(eid: str) -> str:
+    """Enough of an identifier to tell rows apart, the same as in /api/status."""
+    return f"<span class='id'>{html.escape(eid[:12])}</span>"
 
 
 def parse_time(value: str | None) -> float | None:
@@ -281,9 +319,12 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                        status, refresh=False, sess=self._session())
 
         def _nav(self, sess) -> str:
-            if not settings.web_password or not sess:
+            if settings.web_password and not sess:
                 return ""
-            out = "<nav><a href='/'>Dashboard</a><a href='/settings'>Settings</a>"
+            here = urlparse(self.path).path.rstrip("/") or "/"
+            out = "<nav>" + "".join(
+                f"<a href='{path}'{' aria-current=page' if path == here else ''}>{label}</a>"
+                for path, label in (("/", "Dashboard"), ("/others", "Other trackers"), ("/settings", "Settings")))
             if sess:
                 out += (f"<form method='post' action='/logout'><input type='hidden' name='csrf' "
                         f"value='{html.escape(sess.csrf)}'><button>Sign out {html.escape(sess.user)}</button></form>")
@@ -364,6 +405,8 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                     return self._redirect("/login?" + urlencode({"next": target}))
                 if path == "/":
                     return self._dashboard(q, sess)
+                if path == "/others":
+                    return self._others_page(q, sess)
                 if path == "/settings":
                     return self._settings_page(sess, q)
                 if path.startswith("/tag/"):
@@ -480,7 +523,7 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
         def _settings_page(self, sess, q, errors=None, typed=None, login_error="", status=200):
             e = html.escape
             if not settings.web_password:
-                body = ("<p><a href='/'>&larr; Dashboard</a></p><h2>Settings</h2>"
+                body = ("<h2>Settings</h2>"
                         "<p>The settings page needs a login, so that nobody else on your network can change them.</p>"
                         "<p>To set one, run this on the station as the user it runs as, then reload this page:</p>"
                         "<pre>python -m findmy_station set-password</pre>"
@@ -524,6 +567,8 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                     val = typed.get(f.key, cur)
                     ctl = (f"<label><input type='checkbox' name='{f.key}'{' checked' if val else ''}> "
                            f"{e(f.label)}</label>")
+                    if f.key == "log_others":
+                        ctl += "<div class='muted'>They're listed on the <a href='/others'>Other trackers</a> page.</div>"
                 elif f.secret:
                     hint = "set; leave blank to keep it" if cur else "not set"
                     ctl = (f"<label for='{fid}'>{e(f.label)}</label>"
@@ -557,7 +602,7 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                 n = e(t.name)
                 clock = "known" if t.clock_offset is not None else "not found yet"
                 rows.append(
-                    f"<tr><td>{_tag_link(t.name)}</td><td>{clock}</td><td>"
+                    f"<tr><td>{_tag_link(t.name)}</td><td data-l='Clock'>{clock}</td><td>"
                     f"<form method='post' action='/settings' style='margin:0'>{csrf}"
                     f"<input type='hidden' name='action' value='tag'><input type='hidden' name='name' value='{n}'>"
                     f"<input type='text' name='notes' value='{e(t.notes)}' style='width:14rem'> "
@@ -565,7 +610,8 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                     "<button name='op' value='recalibrate'>Find clock again</button> "
                     f"<button name='op' value='remove' onclick=\"return confirm('Remove {n}? Its log stays.')\">Remove</button>"
                     "</form></td></tr>")
-            tags = ("<h2>Tags</h2><table><tr><th>Tag</th><th>Clock</th><th></th></tr>" + "".join(rows) + "</table>"
+            tags = ("<h2>Tags</h2><div class='panel'><table class='set'><tr class='h'><th>Tag</th><th>Clock</th><th>Notes</th></tr>"
+                    + "".join(rows) + "</table></div>"
                     "<p class='muted'>Add tags on the station with <code>import-keys</code> or <code>add-tag</code>, "
                     "so the keys never cross the network.</p>")
             body = "<h2>Settings</h2>" + msg + form + login + tags
@@ -746,28 +792,27 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
             sizes = "".join(f'<option{" selected" if n == limit else ""}>{n}</option>' for n in (50, 200, 1000))
             csv_q = urlencode({k: v for k, v in (("tag", tag), ("event", kind)) if v})
             csv_link = "" if not self._api_allowed() else f' <a href="/api/events.csv?{e(csv_q)}">Download CSV</a>'
-            here = sum(1 for t in snap["tags"] if t["present"])
+            now = time.time()
+            others = len(snap["other_trackers"])
             banner = ("" if settings.web_password else
                       "<p class='note'>No login is set, so anyone who can reach this page can see it. "
                       "Set one with <code>set-password</code> on the station to turn on the login and the "
                       "settings page.</p>")
             body = banner + (
-                f"<h2>Tags</h2><p class='muted'>{here} of {len(snap['tags'])} here. "
-                f"Click a tag for its details.</p>"
-                "<table><tr><th>Tag</th><th>Status</th>" + ("<th>Site</th>" if multi else "")
-                + "<th>Since / last seen</th><th>Signal</th><th>Battery</th></tr>"
-                + "".join(_tag_row(t, multi) for t in snap["tags"]) + "</table>"
+                "<h2>Your tags</h2>"
+                + (f"<p class='sum'>{_summary(snap['tags'])}</p>"
+                   f"<ul class='cards'>{''.join(_card(t, now, multi) for t in snap['tags'])}</ul>" if snap["tags"] else
+                   "<p class='note'>No tags yet. Add them on the station with <code>import-keys</code> or "
+                   "<code>add-tag</code>.</p>")
                 + (_sites_table(snap["sites"]) if multi else "")
                 + "<h2>Arrivals and departures</h2>"
-                f'<form method="get"><select name="tag" onchange="this.form.submit()"><option value="">All tags</option>{opts}</select> '
-                f'<select name="event" onchange="this.form.submit()">{kinds}</select> '
-                f'<select name="limit" onchange="this.form.submit()">{sizes}</select> '
+                f'<form method="get" class="filters"><select name="tag" aria-label="Tag" onchange="this.form.submit()"><option value="">All tags</option>{opts}</select> '
+                f'<select name="event" aria-label="Kind of event" onchange="this.form.submit()">{kinds}</select> '
+                f'<select name="limit" aria-label="How many to show" onchange="this.form.submit()">{sizes}</select> '
                 f'<noscript><button>Show</button></noscript>{csv_link}</form>'
-                "<table><tr><th>Time</th><th>Tag</th><th>Event</th>" + ("<th>Site</th>" if multi else "")
-                + "<th>Detail</th></tr>"
-                + _event_rows(ev, show_site=multi) + "</table>"
-                f"<p class='muted'>Updated {e(dt(time.time()))}. Other Find Hub trackers in range: "
-                f"{len(snap['other_trackers'])}.</p>")
+                + _event_table(ev, show_site=multi) +
+                f"<p class='muted'>Updated {e(dt(now))}. <a href='/others'>Other Find Hub trackers</a> in range: "
+                f"{others}.</p>")
             self._html("BeaconSentinel", body, sess=sess)
 
         def _tag_page(self, name, sess=None):
@@ -775,13 +820,13 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
             info = tag_info(station, name, store)
             if info is None:
                 return self._error(404, f"There's no tag called {name}.")
-            status, when = _status(info)
-            rows = [("Status", status + (f" since {e(when)}" if info["present"] and when else ""))]
+            rows = []
             now = time.time()
             if info["present"] and info.get("since_ts"):
+                rows.append(("Here since", e(dt(info["since_ts"]))))
                 rows.append(("Here for", e(_fmt_duration(now - info["since_ts"]))))
             if not info["present"] and info["calibrated"]:
-                rows.append(("Last seen", e(when)))
+                rows.append(("Last seen", e(dt(info.get("last_seen_ts")) or "never")))
                 if info.get("last_seen_ts"):
                     rows.append(("Away for", e(_fmt_duration(now - info["last_seen_ts"]))))
             multi = station.multi_site
@@ -810,21 +855,134 @@ def serve(station, store, host: str = "127.0.0.1", port: int = 8080, api_token: 
                 if st["first_logged_ts"]:
                     rows.append(("First logged", e(dt(st["first_logged_ts"]))))
                 ev = store.events(tag=info["name"], limit=100)
-                ev_html = ("<h3>Arrivals and departures</h3><table><tr><th>Time</th><th>Event</th>"
-                           + ("<th>Site</th>" if multi else "") + "<th>Detail</th></tr>"
-                           + _event_rows(ev, show_tag=False, show_site=multi) + "</table>")
+                ev_html = "<h3>Arrivals and departures</h3>" + _event_table(ev, show_tag=False, show_site=multi)
                 sig = store.sightings(tag=info["name"], limit=20)
                 if sig:
-                    sig_html = ("<h3>Recent signal readings</h3><table><tr><th>Time</th>"
+                    sig_html = ("<h3>Recent signal readings</h3><div class='panel'><table class='stack'><tr class='h'><th>Time</th>"
                                 + ("<th>Site</th>" if multi else "") + "<th>Signal</th><th>Battery</th></tr>"
-                                + "".join(f"<tr><td>{e(dt(s['ts']))}</td>"
-                                          + (f"<td>{e(s['site'] or '')}</td>" if multi else "") +
-                                          f"<td>{'' if s['rssi'] is None else str(round(s['rssi'])) + ' dBm'}</td>"
-                                          f"<td>{e(s['battery'] or '')}</td></tr>" for s in sig) + "</table>")
-            body = (f"<p><a href='/'>&larr; All tags</a></p><h2>{e(info['name'])}</h2>"
-                    + "<dl>" + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows) + "</dl>"
+                                + "".join(f"<tr><td class='a t'>{e(dt(s['ts']))}</td>"
+                                          + (f"<td class='c'>{e(s['site'] or '')}</td>" if multi else "") +
+                                          f"<td class='b'>{'' if s['rssi'] is None else str(round(s['rssi'])) + ' dBm'}</td>"
+                                          f"<td class='c' data-l='Battery'>{e(s['battery'] or '')}</td></tr>" for s in sig)
+                                + "</table></div>")
+            body = (f"<p><a href='/'>&larr; All tags</a></p><div class='head {_state(info)}'>"
+                    f"<span class='glyph'>{look.tag_icon(info['name'])}</span><h2>{e(info['name'])}</h2>"
+                    f"{_status_pill(info)}{look.battery_pill(info['battery'])}</div>"
+                    + "<div class='panel'><dl>" + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows) + "</dl></div>"
                     + ev_html + sig_html)
             self._html(info["name"], body, sess=sess)
+
+        def _others_page(self, q, sess=None):
+            """Trackers that aren't yours: in range now, and the log of them a
+            day at a time (it can be large, and a day is quick to read)."""
+            e = html.escape
+            now = time.time()
+            snap = station.snapshot(now)
+            multi = snap["multi_site"]
+            body = ("<h2>Other trackers</h2>"
+                    "<p>Find Hub trackers the station hears that aren't yours. Each one changes its identifier about "
+                    "every 17 minutes, so <b>one tracker shows up as many rows</b>, and the station can't tell which "
+                    "rows are the same one or whose it is. A tag of yours is also listed here until its clock is found.</p>"
+                    "<p class='muted'><b>Separated from owner</b> means the tracker says it has been away from its "
+                    "owner's phone for a while.</p>")
+            near = sorted(snap["other_trackers"], key=lambda u: -u["rssi"])
+            body += "<h3>In range now</h3>"
+            if near:
+                body += ("<div class='panel'><table class='stack'><tr class='h'><th>Identifier</th><th>Status</th>"
+                         + ("<th>Site</th>" if multi else "") + "<th>Signal</th><th>Last heard</th><th>Heard for</th></tr>"
+                         + "".join(
+                             f"<tr><td class='a'>{_identifier(u['eid'])}</td><td class='b'>{look.owner_pill(u['utp'])}</td>"
+                             + (f"<td class='c' data-l='Site'>{e(u['site'] or '')}</td>" if multi else "")
+                             + f"<td class='c' data-l='Signal'>{self._signal(u['rssi'])}</td>"
+                             f"<td class='c' data-l='Last heard'>{look.span(now - u['last_seen_ts'])} ago</td>"
+                             f"<td class='c' data-l='Heard for'>{look.span(u['seen_for_s'])}</td></tr>" for u in near)
+                         + "</table></div>")
+            else:
+                body += "<div class='panel'><p class='muted'>None heard in the last 5 minutes.</p></div>"
+            log, live = self._others_log(q, now, snap)
+            self._html("Other trackers", body + log, sess=sess, refresh=live)
+
+        def _signal(self, rssi) -> str:
+            if rssi is None:
+                return ""
+            near = proximity_label(rssi, station.rssi_at_1m)
+            return f"{look.bars(look.BARS.get(near, 1))} {html.escape(near.capitalize())} ({round(rssi)} dBm)"
+
+        def _others_log(self, q, now, snap) -> tuple[str, bool]:
+            """The log part of the page, and whether it's still growing."""
+            e = html.escape
+            multi = snap["multi_site"]
+            today = day_of(now)
+            try:
+                day = date.fromisoformat(q["day"]) if q.get("day") else today
+            except ValueError:
+                raise ValueError("day must look like 2026-12-29") from None
+            try:
+                page = min(max(1, int(q.get("page") or 1)), 100_000)
+            except ValueError:
+                raise ValueError("page must be a whole number") from None
+            separated = q.get("show") == "separated"
+            site = (q.get("site") or "") if multi else ""
+            start, end = day_bounds(day)
+            before, after = store.others_around(start, end) if store else (None, None)
+            total, rows = store.others(start, end, OTHERS_PER_PAGE, (page - 1) * OTHERS_PER_PAGE,
+                                       separated, site or None) if store else (0, [])
+            out = "<h3>Log</h3>"
+            if not station.log_others:
+                out += ("<p class='note'>Logging these is off, so nothing new is added here. To keep a log, tick "
+                        "<b>Also log trackers that aren't yours</b> in <a href='/settings'>Settings</a>, under Log.</p>")
+            if not rows and before is None and after is None and page == 1 and not (separated or site):
+                if station.log_others:
+                    out += ("<div class='panel'><p class='muted'>Nothing logged yet. Trackers appear here once the "
+                            "station hears one.</p></div>")
+                return out, True
+
+            def link(label, **kw):
+                keep = {"day": day.isoformat(), "show": "separated" if separated else "", "site": site, **kw}
+                return f"<a href='/others?{e(urlencode({k: v for k, v in keep.items() if v}))}'>{label}</a>"
+
+            def name(d):
+                return "Today" if d == today else f"{d:%a}, {d:%b} {d.day}" + (f", {d.year}" if d.year != today.year else "")
+
+            out += ("<div class='days'>"
+                    + (link(f"&larr; {name(day_of(before))}", day=day_of(before).isoformat()) if before is not None else "")
+                    + f"<b>{name(day)}</b>"
+                    + (link(f"{name(day_of(after))} &rarr;", day=day_of(after).isoformat()) if after is not None else
+                       link("Today &rarr;", day="") if day < today else "") + "</div>")
+            sites = [x["site"] for x in snap["sites"]] if multi else []
+            if site and site not in sites:
+                sites.append(site)
+            out += (f"<form method='get' class='filters'><input type='hidden' name='day' value='{day.isoformat()}'>"
+                    "<select name='show' aria-label='Which trackers' onchange='this.form.submit()'><option value=''>All</option>"
+                    f"<option value='separated'{' selected' if separated else ''}>Separated from owner only</option></select>"
+                    + ("<select name='site' aria-label='Site' onchange='this.form.submit()'><option value=''>All sites</option>"
+                       + "".join(f"<option{' selected' if s == site else ''}>{e(s)}</option>" for s in sites) + "</select>"
+                       if multi else "")
+                    + "<noscript><button>Show</button></noscript></form>")
+            if not rows:
+                out += "<div class='panel'><p class='muted'>Nothing to show here for this day.</p></div>"
+                return out, day == today and page == 1
+
+            def when(r):
+                a, b = dt(r["first_ts"], with_date=False), dt(r["last_ts"], with_date=False)
+                return e(a if a == b else f"{a.rsplit(' ', 1)[0]} to {b}")
+
+            first = (page - 1) * OTHERS_PER_PAGE + 1
+            out += (f"<p class='muted'>{total:,} identifier{'' if total == 1 else 's'}, last heard first"
+                    + (f". Showing {first:,} to {first + len(rows) - 1:,}" if total > len(rows) else "") + ".</p>"
+                    "<div class='panel'><table class='stack'><tr class='h'><th>Heard</th><th>Identifier</th><th>Status</th>"
+                    + ("<th>Site</th>" if multi else "") + "<th>Strongest signal</th><th>Readings</th></tr>"
+                    + "".join(
+                        f"<tr><td class='c t'>{when(r)}</td><td class='a'>{_identifier(r['eid'])}</td>"
+                        f"<td class='b'>{look.owner_pill(r['separated_from_owner'])}</td>"
+                        + (f"<td class='c' data-l='Site'>{e((r['site'] or '').replace(',', ', '))}</td>" if multi else "")
+                        + f"<td class='c' data-l='Strongest signal'>{self._signal(r['rssi'])}</td>"
+                        f"<td class='c' data-l='Readings'>{r['readings']:,}</td></tr>" for r in rows)
+                    + "</table></div>")
+            if total > OTHERS_PER_PAGE:
+                out += ("<div class='days'>" + (link("&larr; Newer", page=page - 1) if page > 1 else "")
+                        + (link("Older &rarr;", page=page + 1) if first + len(rows) - 1 < total else "") + "</div>")
+            return out, day == today and page == 1
 
     httpd = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()

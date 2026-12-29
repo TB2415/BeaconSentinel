@@ -157,6 +157,7 @@ def test_set_up_and_report(firmware, main, tmp_path):
     seen = main.sightings()
     assert all(now - 5 < s["ts"] <= now for s in seen)           # the station put right the board's clock
     assert 0.8 < seen[0]["ts"] - seen[1]["ts"] < 1.6 and seen[0]["rssi"] == -61
+    wait_for(main.store.events)  # logged just after the reading is
     ev = main.store.events()[0]
     assert (ev["event"], ev["tag"], ev["site"]) == ("arrived", "Keys", "Garage")
     snap = main.st.snapshot()
