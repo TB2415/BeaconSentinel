@@ -183,10 +183,13 @@ def apply_settings(station: Station, current: Settings, new: Settings, log=print
 
 
 def calibrate_pending(station: Station, max_years: float = 3.0, since: float | None = None,
-                      log=print, on_start=None) -> int:
+                      log=print, on_start=None, long_last: dict | None = None,
+                      long_every: float = 0.0) -> int:
     """Try to find the clock of every tag that has none yet, using the
     identifiers the station has heard but not matched.  Returns how many
-    tags were calibrated."""
+    tags were calibrated.  With `long_last` (tag name -> when its full search
+    last ran), a tag's full search runs at most every `long_every` seconds,
+    so tags that are out of range don't keep every CPU core busy."""
     found = 0
     obs = dict(station.observations)
     # Quick guesses for every tag first, so tags with a good hint match within
@@ -195,6 +198,10 @@ def calibrate_pending(station: Station, max_years: float = 3.0, since: float | N
         for tag in list(station.tag_store.tags):
             if tag.clock_offset is not None:
                 continue
+            if stage == "long" and long_last is not None:
+                if time.time() - long_last.get(tag.name, 0.0) < long_every:
+                    continue
+                long_last[tag.name] = time.time()
             if on_start:
                 on_start(tag.name)
             if stage == "quick":
@@ -205,7 +212,8 @@ def calibrate_pending(station: Station, max_years: float = 3.0, since: float | N
             off = calibrate_tag(tag.key, obs, tag.curve, max_years=max_years, since=hint, log=log, stage=stage)
             if off is None:
                 if stage == "long":
-                    log(f"  {tag.name}: no match yet (is it in range? is the key right?)")
+                    log(f"  {tag.name}: no match yet (is it in range? is the key right?)"
+                        + (f" Next full search in {int(long_every // 60)} minutes." if long_last is not None and long_every else ""))
                 continue
             with station.lock:
                 tag.clock_offset = off
@@ -266,6 +274,8 @@ class StationService:
         self.refind_after = 600.0    # a tag with a clock, unmatched this long...
         self.refind_every = 1800.0   # ...has its clock checked again at most this often
         self._refind_last: dict[str, float] = {}
+        self.long_every = 1800.0     # full clock search for one tag at most this often
+        self._long_last: dict[str, float] = {}
         self._pruned_at = 0.0
         self.prune_every = 3600.0
 
@@ -357,6 +367,7 @@ class StationService:
             self.station.tag_store.save()
         self._cal_tried.clear()
         self._cal_last = 0.0
+        self._long_last.pop(name, None)
 
     def quiet_tags(self, now: float | None = None) -> list:
         """Tags with a clock that no advert has matched for `refind_after`
@@ -403,7 +414,8 @@ class StationService:
                                  on_start=lambda n: setattr(self, "calibrating", n))
                 if pending:
                     calibrate_pending(self.station, self.settings.max_years, self.settings.added_ts(),
-                                      log=self.log, on_start=lambda n: setattr(self, "calibrating", n))
+                                      log=self.log, on_start=lambda n: setattr(self, "calibrating", n),
+                                      long_last=self._long_last, long_every=self.long_every)
             except Exception as e:
                 self.log(f"Calibration failed: {type(e).__name__}: {e}")
             finally:

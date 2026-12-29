@@ -121,3 +121,22 @@ def test_tag_whose_counter_restarted_is_found_again(tmp_path):
     assert refind_quiet(st, [ts.tags[0]], log=lambda m: None, now=now + 40) == 1
     st.handle_frame("a", -60, frame(KEY, counter + 100), now + 100)
     assert st.presence.state("Keys").last_seen == now + 100
+
+
+def test_full_search_for_missing_tag_is_not_repeated_constantly(tmp_path):
+    """A tag that is out of range (or has a wrong key) gets a full clock search
+    at most every half hour, not every couple of minutes."""
+    from findmy_station.service import calibrate_pending
+    ts = TagStore(tmp_path / "tags.json")
+    ts.tags = [Tag("Away", KEY.hex())]
+    st = Station(ts, None, PresenceTracker(), log=lambda m: None)
+    now = time.time()
+    st.handle_frame("x", -70, frame(KEY2, 1_000_000), now)   # a stranger
+    logs = []
+    last = {}
+    calibrate_pending(st, max_years=0.01, log=logs.append, long_last=last, long_every=1800)
+    assert any("full search" in m for m in logs) and "Away" in last
+    logs.clear()
+    calibrate_pending(st, max_years=0.01, log=logs.append, long_last=last, long_every=1800)
+    assert any("quick check" in m for m in logs)
+    assert not any("full search" in m for m in logs)

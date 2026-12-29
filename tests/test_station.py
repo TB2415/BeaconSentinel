@@ -271,7 +271,7 @@ def test_uuid_is_explained_as_device_id():
         normalise_eik("1234abcd-12ab-34cd-56ef-1234567890ab")
 
 
-def test_import_keys(tmp_path):
+def test_import_keys(tmp_path, capsys):
     import json
     from findmy_station.cli import build_parser
     from findmy_station.tags import TagStore
@@ -292,6 +292,12 @@ def test_import_keys(tmp_path):
     args.func(args)
     t = TagStore(data / "tags.json").tags[0]
     assert t.eik == k2 and t.clock_offset is None and t.paired == 1700000000
+    assert "New key (the station will find its clock again): Keys" in capsys.readouterr().out
+    # the same key again keeps the clock and says so
+    ts = TagStore(data / "tags.json"); ts.tags[0].clock_offset = 7; ts.save()
+    args.func(args)
+    assert TagStore(data / "tags.json").tags[0].clock_offset == 7
+    assert "Key unchanged: Keys" in capsys.readouterr().out
 
 
 def test_candidate_range_stages():

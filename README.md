@@ -86,6 +86,9 @@ with a clock hasn't matched for 10 minutes while other Find Hub trackers are
 heard, the station checks (at most every 30 minutes per tag) whether its clock
 jumped by up to 30 days or started again from zero, and fixes it; the log says
 "found again". After a bigger change, such as some resets, recalibrate it.
+A tag with no clock yet gets a quick check every few minutes and a full search
+at most every 30 minutes, so tags that are out of range or have a wrong key
+don't keep every CPU core busy.
 
 After a restart, tags that were here stay here: the station picks up from the
 log instead of logging every tag as arriving again. A tag that isn't heard
@@ -442,6 +445,95 @@ On Windows, open the receiver window at sign-in: put a shortcut to
 `pythonw -m findmy_station receiver-gui` (started in this folder) in the
 Startup folder (Win+R, `shell:startup`).
 
+### ESP32 boards as receivers
+
+A small ESP32 board can take the place of a receiver PC. It listens over
+Bluetooth, sends over Wi-Fi, and shows up under **Sites** like any other
+receiver, with no change on the main station (0.3.0 or newer). It holds no tag
+keys, and needs only USB power once it's set up.
+
+Made for the **ESP32-C3 SuperMini Plus** (and the plain SuperMini). Classic
+ESP32 and ESP32-S3 boards are included too; see "Other boards" below.
+
+You need the main station's receiver key (`python -m findmy_station
+receiver-key` on the station shows it) and its address on your network.
+
+**1. Put the program on the board.** On a PC with Python, plug the board in with
+a USB-C cable that carries data, then in this folder:
+
+```bash
+py -m pip install platformio             # once. Linux and Mac: python3 instead of py
+cd esp32_receiver
+py -m platformio run -t upload           # the first time also downloads the ESP32 tools
+```
+
+If it can't find or connect to the board: hold **BOOT**, press and release
+**RESET** (**RST**), let go of BOOT, and run the last line again. Press RESET
+when it's done.
+
+**2. Set it up.** With the board still plugged in:
+
+```bash
+py -m platformio device monitor
+```
+
+Press Enter and answer five questions: the Wi-Fi name and password, the main
+station's address (`192.168.1.10` is enough for the usual port 8090), a site
+name for this board, and the receiver key. The password and key show as stars.
+You should then see:
+
+```
+Connected to Wi-Fi "Home" as 192.168.1.57, signal -58 dBm.
+The main station accepted this board as "Garage".
+```
+
+Ctrl+C closes the monitor. Move the board to its place on any USB charger; it
+starts by itself.
+
+**More boards:** repeat both steps with one board plugged in at a time, and
+give each its own site name. Two boards with the same name would look like one.
+
+In the monitor, `status` shows the signal and what's been heard and sent,
+`setup` changes the settings (Enter keeps a saved answer) and `forget` erases
+them.
+
+The colour light on the Plus:
+
+| light | meaning |
+|---|---|
+| blue | not set up yet |
+| yellow | not on the Wi-Fi |
+| red | on the Wi-Fi, but the main station isn't answering or refuses the board |
+| short green flashes | sending; all is well |
+
+Things to know:
+
+- **2.4 GHz Wi-Fi only**, and on a network that can reach the main station
+  (guest networks often can't). Use the station's IP address, and reserve it in
+  your router so it doesn't change.
+- **Antenna.** The Plus has a small antenna on the board and a socket for an
+  external one. The external one usually does nothing until a solder pad next
+  to the socket is changed; sellers differ, so check yours. Keep either away
+  from metal. Some of these boards only join Wi-Fi at reduced power; the program
+  tries that by itself.
+- **One radio.** The chip shares it between Wi-Fi and Bluetooth, so a board
+  misses more broadcasts than a PC. Tags broadcast at least every 2 seconds and
+  the station waits 3 minutes before saying one has left, so that rarely shows.
+- **When the station or Wi-Fi is away**, a board keeps up to 1,000 readings in
+  memory, one per tracker every 30 seconds: close to an hour with 10 trackers
+  around, counting strangers'. Then the oldest go. They're lost if the board
+  loses power. A receiver PC keeps 7 days on disk.
+- **Plain `http://` only**, so keep boards on your own network. For a place
+  across the internet, use a receiver PC (below).
+- **256-bit tags** aren't heard; the common 160-bit ones are.
+- The Wi-Fi password and receiver key are stored on the board unencrypted.
+  Type `forget` before you give one away; if one is stolen, make a new key with
+  `receiver-key --new` and change the Wi-Fi password.
+
+**Other boards:** `py -m platformio run -e esp32dev -t upload` for classic ESP32
+boards, `-e esp32s3` for ESP32-S3 through its built-in USB port. They run the
+same program without the light.
+
 ### Receivers over the internet
 
 The receiver key travels with every request. On your own network that's fine;
@@ -493,7 +585,8 @@ The tests cover the curve maths (checked against the `ecdsa` and
 parsing, flag decoding, matching with clock drift, calibration, the
 arrive/leave logic, the SQLite log, the event hook, the web pages, login and
 settings page, receivers and sites (strongest site, moves, offline catch-up,
-the network link), and both windows. They
+the network link), both windows, and the ESP32 receiver's program (run on the
+PC against a real station; needs `g++`, otherwise skipped). They
 cannot exercise a real Bluetooth radio, and Google publishes no official
 identifier test values, so the first real check is your own tags: if
 `calibrate` matches them, the identifier maths is right.
@@ -520,6 +613,11 @@ findmy_station/
   service.py     settings, background scanning and automatic calibration, shared by `run` and the window
   demo.py        simulated run
   cli.py         commands
+esp32_receiver/
+  platformio.ini board settings and versions
+  src/core.h     recognises Find Hub adverts, queue, clock, JSON and setup questions
+  src/main.cpp   Bluetooth, Wi-Fi, sending, the light and USB setup
+tests/esp32_host/ stand-ins for the ESP32 libraries, used only by the tests
 tools/
   export_keys.py run inside GoogleFindMyTools to export your tags' keys
 ```
@@ -531,7 +629,7 @@ tools/
   `receiver.json` holds the receiver key. All are written readable only by
   their owner. Don't commit them or share them: anyone with a tag's key can
   follow that tag. The included `.gitignore` leaves them out.
-- The receiver key only lets a PC send readings to the main station; it can't
+- The receiver key only lets a receiver send readings to the main station; it can't
   read the log or change anything. If a receiver is lost, make a new key with
   `receiver-key --new` and give it to the others.
 - Found a security problem? Please report it privately to the maintainer

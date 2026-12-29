@@ -56,7 +56,7 @@ def cmd_import_keys(args):
     if not isinstance(entries, list) or not entries:
         sys.exit(f"{src} has no tags in it. Make it with tools/export_keys.py.")
     ts = TagStore(tags_path)
-    added, updated = [], []
+    added, changed, same = [], [], []
     for i, e in enumerate(entries, 1):
         name = str(e.get("name") or f"Tag {i}").strip()
         try:
@@ -70,16 +70,20 @@ def cmd_import_keys(args):
         if old:
             if old.eik != key:
                 old.eik, old.clock_offset = key, None
+                changed.append(old.name)
+            else:
+                same.append(old.name)
             old.paired = paired or old.paired
-            updated.append(name)
         else:
             ts.add(Tag(name, key, paired=paired))
             added.append(name)
     ts.save()
     if added:
         print("Added: " + ", ".join(added))
-    if updated:
-        print("Updated: " + ", ".join(updated))
+    if changed:
+        print("New key (the station will find its clock again): " + ", ".join(changed))
+    if same:
+        print("Key unchanged: " + ", ".join(same))
     print(f"Keys are stored in {tags_path} (readable only by you).")
     print(f"You can delete {src} now; it holds the same keys.")
 
